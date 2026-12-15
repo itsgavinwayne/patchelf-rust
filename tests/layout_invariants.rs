@@ -450,6 +450,106 @@ fn huge_load_alignment_is_ignored() {
     }
 }
 
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// What a relayout moves does not linger behind: the old copies of the
+/// relocated sections, the program header table where it was and, for an
+/// executable, the trimmed prefix of the first `PT_LOAD` are written as zeros
+/// (upstream's shared-rpath counts strings). `--no-clobber-old-sections` keeps
+/// them, as the reference's flag does.
+#[test]
+fn old_copies_are_clobbered() {
+    if !zig_available() {
+        return;
+    }
+    // Append layout: .dynstr grows and moves; the old rpath and the symbol
+    // names it held must not appear a second time.
+    let file = copy("exe-dyn-le", "clobber-pie");
+    let before = std::fs::read(&file).unwrap();
+    let img = parser::parse(&before).unwrap();
+    let old_rpath = b"/opt/custom/lib";
+    let sym = b"__libc_start_main";
+    let (rpaths, syms) = (count(&before, old_rpath), count(&before, sym));
+    let dynstr_old = img.shdrs[img.find_section(".dynstr").unwrap()].offset;
+    drop(img);
+    patch(&file, &["--set-rpath", &long_rpath(300)]);
+    let after = std::fs::read(&file).unwrap();
+    assert_eq!(count(&after, old_rpath), rpaths - 1, "old rpath lingers");
+    assert_eq!(count(&after, sym), syms, "old .dynstr lingers");
+    let img = parser::parse(&after).unwrap();
+    let dynstr_new = img.shdrs[img.find_section(".dynstr").unwrap()].offset;
+    assert_ne!(dynstr_new, dynstr_old, "fixture: .dynstr moves");
+    drop(img);
+    assert_runs(&file);
+
+    // Header layout: the shifted file's dead prefix, with the old ELF header,
+    // table and the sections that moved, is zero up to the trimmed LOAD (or
+    // the end of the removed one).
+    let file = copy("exe-nopie-le", "clobber-exec");
+    let before = std::fs::read(&file).unwrap();
+    let img = parser::parse(&before).unwrap();
+    let interp = img.find_section(".interp").unwrap();
+    let path = img.section_data[interp].to_vec();
+    let paths = count(&before, &path);
+    let orig_first = loads(&img).into_iter().min_by_key(|p| p.vaddr).unwrap();
+    let orig_vaddr = orig_first.vaddr;
+    let orig_end = orig_first.offset + orig_first.filesz;
+    drop(img);
+    patch(&file, &["--set-rpath", &long_rpath(300)]);
+    let after = std::fs::read(&file).unwrap();
+    let img = parser::parse(&after).unwrap();
+    let shift = after.len() as u64 - before.len() as u64;
+    let dead_end = loads(&img)
+        .into_iter()
+        .find(|p| p.vaddr >= orig_vaddr && p.vaddr < orig_vaddr + orig_end)
+        .map_or(shift + orig_end, |p| p.offset);
+    // Every byte of it that nothing live covers must be zero.
+    let live = |img: &formatelf::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = img
+            .shdrs
+            .iter()
+            .filter(|s| s.sh_type != sht::NOBITS)
+            .map(|s| (s.offset, s.offset + s.size))
+            .collect();
+        v.extend(
+            img.phdrs
+                .iter()
+                .filter(|p| p.p_type != pt::LOAD && p.filesz != 0)
+                .map(|p| (p.offset, p.offset + p.filesz)),
+        );
+        let table = img.ehdr.phoff + u64::from(img.ehdr.phentsize) * img.phdrs.len() as u64;
+        v.push((img.ehdr.phoff, table));
+        v
+    };
+    let live = live(&img);
+    drop(img);
+    let mut stale = 0;
+    for (i, &b) in after[usize::try_from(shift).unwrap()..usize::try_from(dead_end).unwrap()]
+        .iter()
+        .enumerate()
+    {
+        let at = shift + i as u64;
+        if b != 0 && !live.iter().any(|&(a, e)| at >= a && at < e) {
+            stale += 1;
+        }
+    }
+    assert_eq!(stale, 0, "bytes of the dead prefix left behind");
+    assert_eq!(count(&after, &path), paths, "old .interp lingers");
+    assert_runs(&file);
+
+    // The flag keeps the old bytes.
+    let file = copy("exe-dyn-le", "clobber-kept");
+    patch(
+        &file,
+        &["--no-clobber-old-sections", "--set-rpath", &long_rpath(300)],
+    );
+    let kept = std::fs::read(&file).unwrap();
+    assert_eq!(count(&kept, sym), syms + 1, "old .dynstr should remain");
+    assert_runs(&file);
+}
+
 /// An appended region is recognized as ours by the section header table right
 /// behind it. With the table moved away (a linker's last data segment has its
 /// sections and tables there instead), the next patch appends a fresh region

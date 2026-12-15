@@ -2,9 +2,11 @@
 //! the program and section header tables, and each section's data, placed at
 //! the offsets the layout engine assigned. Gaps are copied verbatim from the
 //! input at `output offset - shift` (`shift` is 0 for the append layout), so
-//! unchanged bytes (.text, padding, the stale image of a relocated section)
-//! survive without being enumerated. Anything not backed by the input stays
-//! zero. Overlapping spans signal an inconsistent layout and are rejected.
+//! unchanged bytes (.text, padding) survive without being enumerated, except
+//! in the ranges the engine declares dead (the old copies of relocated
+//! sections), which are written as zeros. Anything not backed by the input
+//! stays zero. Overlapping spans signal an inconsistent layout and are
+//! rejected.
 
 use std::borrow::Cow;
 use std::io::Write;
@@ -14,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::ir::{ElfImage, sht, usize_at};
 
 /// How the output relates to the input file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Placement {
     /// Size of the output file.
     pub total: u64,
@@ -25,6 +27,11 @@ pub struct Placement {
     /// where they were: they are written last, ending at `total`, so tools
     /// that seek back from EOF keep finding them.
     pub tail: Option<u64>,
+    /// Output ranges `[start, end)` that held something in the input and
+    /// hold nothing now (the old copies of relocated sections, the program
+    /// header table where it was): written as zeros instead of copied, so
+    /// stale strings and tables do not linger in the file. Sorted, disjoint.
+    pub dead: Vec<(u64, u64)>,
 }
 
 /// A changed region placed at `at` in the output.
@@ -132,7 +139,13 @@ pub(crate) fn write_placed(
     placement: &Placement,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let Placement { total, shift, tail } = *placement;
+    let Placement {
+        total,
+        shift,
+        tail,
+        dead,
+    } = placement;
+    let (total, shift, tail) = (*total, *shift, *tail);
     let orig_len = original.len() as u64;
     let tail_len = tail.map_or(0, |t| orig_len.saturating_sub(t));
     let tail_at = total.saturating_sub(tail_len);
@@ -160,13 +173,37 @@ pub(crate) fn write_placed(
     // the input does not back (below `shift`, past its end, and where its tail
     // used to be before moving to the end).
     let backed = tail.unwrap_or(orig_len);
-    let fill = |out: &mut dyn Write, at: u64, len: u64| -> Result<()> {
+    let copy = |out: &mut dyn Write, at: u64, len: u64| -> Result<()> {
         let lead = shift.saturating_sub(at).min(len);
         zero_fill(out, lead)?;
         let start = (at + lead).saturating_sub(shift).min(backed);
         let avail = (backed - start).min(len - lead);
         io(out.write_all(&original[usize_at(start)..usize_at(start + avail)]))?;
         zero_fill(out, len - lead - avail)
+    };
+    // A gap is copied in pieces cut at the dead ranges, which are zeroed.
+    let fill = |out: &mut dyn Write, mut at: u64, end: u64| -> Result<()> {
+        let mut it = dead.iter().copied().peekable();
+        while at < end {
+            // Skip the ranges that lie entirely before the gap.
+            while let Some((_, e)) = it.peek().copied()
+                && e <= at
+            {
+                it.next();
+            }
+            let (piece_end, is_dead) = match it.peek().copied() {
+                Some((s, e)) if s <= at => (end.min(e), true),
+                Some((s, _)) => (end.min(s), false),
+                None => (end, false),
+            };
+            if is_dead {
+                zero_fill(out, piece_end - at)?;
+            } else {
+                copy(out, at, piece_end - at)?;
+            }
+            at = piece_end;
+        }
+        Ok(())
     };
 
     let mut cur = 0u64;
@@ -185,13 +222,13 @@ pub(crate) fn write_placed(
             )));
         }
         if s.at > cur {
-            fill(out, cur, s.at - cur)?;
+            fill(out, cur, s.at)?;
         }
         io(out.write_all(&s.bytes))?;
         cur = s.at + len;
     }
     if total > cur {
-        fill(out, cur, total - cur)?;
+        fill(out, cur, total)?;
     }
     Ok(())
 }

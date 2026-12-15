@@ -27,6 +27,10 @@
 //! does: a `PT_NOTE` that covered several note sections becomes one segment
 //! per section, whether the notes moved or not. A rewrite that leaves the
 //! table's entries alone (nothing grew, nothing moved) normalizes nothing.
+//! Both also clobber what they move (unless `--no-clobber-old-sections`): the
+//! old copies of the relocated sections, the program header table where it
+//! was and, in the header layout, the trimmed prefix of the first `PT_LOAD`
+//! are written as zeros rather than left behind as dead bytes.
 //!
 //! Which sections move: those that grew or are new; everything an earlier run
 //! of this engine parked in an appended region (re-patching then reuses that
@@ -78,6 +82,119 @@ impl Span {
 }
 
 /// File range of a section's contents; `None` for `SHT_NOBITS` or empty ones.
+impl Span {
+    /// The same range moved `by` bytes later.
+    fn shifted(self, by: u64) -> Span {
+        Span::new(self.start.saturating_add(by), self.end.saturating_add(by))
+    }
+}
+
+/// `ranges` with every byte that `live` covers taken out: what remains of
+/// them holds nothing live. Both sides may be in any order and overlap.
+fn subtract(ranges: &[Span], live: &[Span]) -> Vec<Span> {
+    fn normalize(v: &[Span]) -> Vec<Span> {
+        let mut v: Vec<Span> = v.to_vec();
+        v.sort_by_key(|s| (s.start, s.end));
+        let mut out: Vec<Span> = Vec::with_capacity(v.len());
+        for s in v {
+            match out.last_mut() {
+                Some(last) if s.start <= last.end => last.end = last.end.max(s.end),
+                _ => out.push(s),
+            }
+        }
+        out
+    }
+    let live = normalize(live);
+    let mut out = Vec::new();
+    for r in normalize(ranges) {
+        let mut cur = r.start;
+        for l in &live {
+            if l.end <= cur {
+                continue;
+            }
+            if l.start >= r.end {
+                break;
+            }
+            if l.start > cur {
+                out.push(Span::new(cur, l.start));
+            }
+            cur = cur.max(l.end);
+            if cur >= r.end {
+                break;
+            }
+        }
+        if cur < r.end {
+            out.push(Span::new(cur, r.end));
+        }
+    }
+    out
+}
+
+/// Output ranges that held something in the input and hold nothing now: the
+/// old copies of the `relocate`d sections and the program header table where
+/// it was, plus `cut` (the header layout's trimmed prefix), all `shift` later;
+/// minus everything live in `image` (header tables, sections, segments with
+/// data) and the overlay, which starts at output offset `tail_at`. Without
+/// `clobber` (`--no-clobber-old-sections`) the old bytes stay, as the
+/// reference's flag keeps them.
+fn dead_ranges(
+    image: &ElfImage<'_>,
+    orig: &ElfImage<'_>,
+    relocate: &[usize],
+    shift: u64,
+    cut: Option<Span>,
+    tail_at: Option<u64>,
+    clobber: bool,
+) -> Vec<(u64, u64)> {
+    if !clobber {
+        return Vec::new();
+    }
+    let phentsize = u64::from(orig.ehdr.phentsize);
+    // Sections an op added have no old copy.
+    let mut dead: Vec<Span> = relocate
+        .iter()
+        .copied()
+        .filter(|&i| i < orig.shdrs.len())
+        .filter_map(|i| file_span(&orig.shdrs[i]))
+        .map(|s| s.shifted(shift))
+        .collect();
+    dead.push(
+        Span::new(
+            orig.ehdr.phoff,
+            orig.ehdr
+                .phoff
+                .saturating_add(orig.phdrs.len() as u64 * phentsize),
+        )
+        .shifted(shift),
+    );
+    dead.extend(cut.map(|c| c.shifted(shift)));
+    let mut live = vec![
+        Span::new(0, ehsize(image)),
+        Span::new(image.ehdr.phoff, image.ehdr.phoff + pht_len(image)),
+        Span::new(
+            image.ehdr.shoff,
+            image.ehdr.shoff + image.shdrs.len() as u64 * u64::from(image.ehdr.shentsize),
+        ),
+    ];
+    live.extend(image.shdrs.iter().filter_map(file_span));
+    // A non-load segment describes bytes of its own (a note, the interpreter,
+    // the dynamic array); a PT_LOAD only frames whatever lies inside it.
+    live.extend(
+        image
+            .phdrs
+            .iter()
+            .filter(|p| p.p_type != ir::pt::LOAD)
+            .filter_map(seg_span),
+    );
+    if let Some(t) = tail_at {
+        live.push(Span::new(t, u64::MAX));
+    }
+    subtract(&dead, &live)
+        .into_iter()
+        .map(|s| (s.start, s.end))
+        .collect()
+}
+
 fn file_span(s: &Shdr) -> Option<Span> {
     (s.sh_type != sht::NOBITS && s.size != 0)
         .then(|| Span::new(s.offset, s.offset.saturating_add(s.size)))
@@ -977,9 +1094,11 @@ fn plan_shift(
     (base_vaddr >= shift && base_vaddr - shift >= 0x1_0000).then(|| (shift, base_vaddr - shift))
 }
 
-/// Header layout (see module doc). Returns `Ok(None)` without touching the
-/// image when there is no room below the image, so the caller can fall back to
-/// the append layout.
+/// Header layout (see module doc). `reclaim` is the default mode: a region an
+/// earlier run appended is reused, and the old copies of what moves are
+/// clobbered; `--no-clobber-old-sections` turns both off. Returns `Ok(None)`
+/// without touching the image when there is no room below the image, so the
+/// caller can fall back to the append layout.
 #[allow(clippy::too_many_arguments)]
 fn relayout_shifted(
     image: &mut ElfImage<'_>,
@@ -1042,6 +1161,15 @@ fn relayout_shifted(
     else {
         return Ok(None);
     };
+    // What the trim takes off the first LOAD, and everything the shift
+    // leaves before it, is dead in the output.
+    let cut = Span::new(
+        0,
+        match first_kept {
+            Some(k) => first.offset.saturating_add(k.saturating_sub(first.vaddr)),
+            None => first.offset.saturating_add(first.filesz),
+        },
+    );
     if debug {
         eprintln!(
             "formatelf: shifting the file by {shift:#x}; header LOAD at {header_vaddr:#x} \
@@ -1091,6 +1219,7 @@ fn relayout_shifted(
         total,
         shift,
         tail: None,
+        dead: dead_ranges(image, orig, &relocate, shift, Some(cut), None, reclaim),
     }))
 }
 
@@ -1447,6 +1576,7 @@ fn relayout_appended(
         Some(o) => sht_end + orig_len.saturating_sub(o),
         None => sht_end,
     };
+    let tail_at = overlay.map(|o| total.saturating_sub(orig_len.saturating_sub(o)));
 
     let (moves, new_phdrs) = region.emit(image, start, vaddr, align)?;
     sync_segments(image, &relocate, &follows, None, new_phdrs.len());
@@ -1465,6 +1595,7 @@ fn relayout_appended(
         total,
         shift: 0,
         tail: overlay,
+        dead: dead_ranges(image, orig, &relocate, 0, None, tail_at, reclaim),
     })
 }
 

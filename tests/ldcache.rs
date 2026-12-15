@@ -390,6 +390,18 @@ fn warnings_and_rejections_match_the_reference() {
     );
     assert!(parse(&bin).find_section(".note.nixos.ldcache").is_none());
 
+    // It is a flag, as with the reference: named twice, it builds once and
+    // warns once.
+    let bin = copy("exe-dyn-le", "ldcache-warn-twice");
+    patch(&bin, &["--remove-rpath"]);
+    let (ok, err) = try_patch(&[
+        "--build-resolution-cache",
+        "--build-resolution-cache",
+        bin.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+
     // --force-rpath is refused, before anything is read.
     let bin = copy("exe-dyn-le", "ldcache-warn-force");
     let (ok, err) = try_patch(&[

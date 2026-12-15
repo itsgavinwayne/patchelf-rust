@@ -97,11 +97,11 @@ pub fn apply(
     Ok(())
 }
 
-/// Apply `ops` to `image` in order, except that a `--build-resolution-cache`
-/// runs after every edit of the run path and the `DT_NEEDED` set in the same
-/// command, as the reference does: its cache describes the file the command
-/// leaves behind, not the one it found, and the edits would otherwise drop
-/// the note they just saw built.
+/// Apply `ops` to `image` in order, except that `--build-resolution-cache`
+/// runs once, after every edit of the run path and the `DT_NEEDED` set in
+/// the same command, as the reference does: it is a flag there, and its
+/// cache describes the file the command leaves behind, not the one it
+/// found (the edits would otherwise drop the note they just saw built).
 ///
 /// # Errors
 /// As [`apply`], for the first op that fails.
@@ -111,15 +111,15 @@ pub fn apply_all(
     mods: &Modifiers,
     report: &mut Report,
 ) -> Result<()> {
-    let mut caches = 0;
+    let cache = ops
+        .iter()
+        .any(|op| matches!(op, Operation::BuildResolutionCache));
     for op in ops {
-        if matches!(op, Operation::BuildResolutionCache) {
-            caches += 1;
-        } else {
+        if !matches!(op, Operation::BuildResolutionCache) {
             apply(image, op, mods, report)?;
         }
     }
-    for _ in 0..caches {
+    if cache {
         apply(image, &Operation::BuildResolutionCache, mods, report)?;
     }
     Ok(())

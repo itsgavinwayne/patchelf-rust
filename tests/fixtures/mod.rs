@@ -127,7 +127,7 @@ pub fn ours() -> &'static Path {
 
 /// Run a read-only op on `file` and return its stdout, asserting success.
 pub fn out(bin: &Path, op: &str, file: &Path) -> String {
-    let o = Command::new(bin).arg(op).arg(file).output().unwrap();
+    let o = retry_txtbusy(|| Command::new(bin).arg(op).arg(file).output()).unwrap();
     assert!(o.status.success(), "{op} on {} failed", file.display());
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -218,22 +218,48 @@ pub fn toolchain_sos() -> Vec<PathBuf> {
 
 /// Apply our formatelf to `file`, asserting success.
 pub fn patch(file: &Path, args: &[&str]) {
-    let st = Command::new(ours()).args(args).arg(file).status().unwrap();
+    let st = retry_txtbusy(|| Command::new(ours()).args(args).arg(file).status()).unwrap();
     assert!(st.success(), "patch {args:?} failed");
 }
 
+/// Run our formatelf with `args` on `file` and return (success, stderr).
+///
 /// The reference patchelf, but only if both it and zig are present; otherwise
-/// the caller skips. Differential tests gate on this.
+/// the caller skips (and the missing tool is named on stderr once). Differential tests gate on this.
 pub fn guard() -> Option<PathBuf> {
-    if !zig_available() {
-        eprintln!("skipping: zig not on PATH");
-        return None;
+    zig_available().then(c_patchelf).flatten()
+}
+
+/// Run `f`, retrying while it fails with `ETXTBSY`. On some bind mounts
+/// (the virtiofs of `OrbStack`, and its overlayfs too) a copy of a binary, or the
+/// `exec` of a fresh copy, fails that way for some tens of milliseconds while
+/// another thread writes or executes another copy of the same binary; the
+/// tests that copy and run the binary under test in parallel hit it about
+/// every other run. Waits 10–20 ms between tries, for at most a second.
+pub fn retry_txtbusy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const CAP: std::time::Duration = std::time::Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < CAP =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let r = c_patchelf();
-    if r.is_none() {
-        eprintln!("skipping: reference patchelf not built");
+}
+
+/// Say once per process that a tool the tests need is missing, so a test
+/// that returns early for it is visible in the output and not a silent pass.
+fn note_missing(what: &'static str) {
+    static SAID: OnceLock<()> = OnceLock::new();
+    if SAID.set(()).is_ok() {
+        eprintln!("skipping tests that need {what}");
     }
-    r
 }
 
 /// Execute `file` and assert success, but skip silently when its `PT_INTERP`
@@ -257,7 +283,9 @@ pub fn assert_runs(file: &Path) {
         }
     }
     assert!(
-        Command::new(file).status().unwrap().success(),
+        retry_txtbusy(|| Command::new(file).status())
+            .unwrap()
+            .success(),
         "{} failed to run",
         file.display()
     );
@@ -287,11 +315,20 @@ pub fn c_patchelf() -> Option<PathBuf> {
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../patchelf/src/patchelf"),
     };
-    p.exists().then_some(p)
+    let found = p.exists();
+    if !found {
+        note_missing("the reference patchelf (build it and set PATCHELF_REFERENCE)");
+    }
+    found.then_some(p)
 }
 
 pub fn zig_available() -> bool {
-    std::env::var_os("FORMATELF_ZIG_FIXTURES").is_some() || tool_available("zig", &["version"])
+    let ok =
+        std::env::var_os("FORMATELF_ZIG_FIXTURES").is_some() || tool_available("zig", &["version"]);
+    if !ok {
+        note_missing("zig on PATH (the ELF fixtures are compiled with it)");
+    }
+    ok
 }
 
 /// True if `cmd args...` runs and exits successfully.

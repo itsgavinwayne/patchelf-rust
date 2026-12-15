@@ -8,6 +8,7 @@ mod fixtures;
 
 use fixtures::{ours, sample};
 use formatelf::ir::sht;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -72,18 +73,45 @@ impl Base {
     }
 }
 
-/// Run our binary; return (exit code, stderr, stdout).
+/// Run our binary; return (exit code, stderr, stdout). A malformed input
+/// must not hang it: after `LIMIT` the child is killed and the test fails
+/// saying so, instead of the whole `cargo test` waiting on it.
 fn run(args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(ours()).args(args).output().unwrap();
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+    let started = std::time::Instant::now();
+    let mut child = Command::new(ours())
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if started.elapsed() >= LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{} still running after {LIMIT:?} on {args:?}",
+                    ours().display()
+                );
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    child.stderr.take().unwrap().read_to_end(&mut err).unwrap();
     assert!(
-        o.status.code().is_some(),
+        status.code().is_some(),
         "killed by a signal running {args:?}: {}",
-        String::from_utf8_lossy(&o.stderr)
+        String::from_utf8_lossy(&err)
     );
     (
-        o.status.code().unwrap(),
-        String::from_utf8_lossy(&o.stderr).into_owned(),
-        String::from_utf8_lossy(&o.stdout).into_owned(),
+        status.code().unwrap(),
+        String::from_utf8_lossy(&err).into_owned(),
+        String::from_utf8_lossy(&out).into_owned(),
     )
 }
 

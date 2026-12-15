@@ -12,21 +12,41 @@ fn tmp(name: impl AsRef<Path>) -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
 
-/// A copy of the binary under test named `name`, in a directory of its own
-/// (a running executable cannot be unlinked or overwritten).
-fn named(name: &str) -> PathBuf {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = tmp(format!("identity-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join(name);
-    std::fs::copy(fixtures::ours(), &p).unwrap();
-    p
+/// The copies a test makes, removed when the test is over (also when it
+/// panics), so repeated runs do not pile them up.
+#[derive(Default)]
+struct Scratch(Vec<PathBuf>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
-/// What `prog` prints for `args`: (exit code, stdout, stderr).
+impl Scratch {
+    /// A copy of the binary under test named `name`, in a directory of its
+    /// own: a running executable cannot be overwritten, and the two tests
+    /// run in parallel. The copy is retried while the source is busy (a
+    /// sibling copy being written or executed).
+    fn named(&mut self, name: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = tmp(format!("identity-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        self.0.push(dir.clone());
+        let p = dir.join(name);
+        fixtures::retry_txtbusy(|| std::fs::copy(fixtures::ours(), &p)).unwrap();
+        p
+    }
+}
+
+/// What `prog` prints for `args`: (exit code, stdout, stderr). `prog` is a
+/// fresh copy, which a parallel writer or executor of a sibling copy can
+/// leave busy for a moment; the spawn is retried meanwhile.
 fn run(prog: &Path, args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(prog).args(args).output().unwrap();
+    let o = fixtures::retry_txtbusy(|| Command::new(prog).args(args).output()).unwrap();
     (
         o.status.code().unwrap(),
         String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -38,7 +58,8 @@ fn run(prog: &Path, args: &[&str]) -> (i32, String, String) {
 fn under_the_references_name_it_answers_as_patchelf() {
     let version = env!("CARGO_PKG_VERSION");
     for name in ["patchelf", "patchelf-0.19.3"] {
-        let prog = named(name);
+        let mut scratch = Scratch::default();
+        let prog = scratch.named(name);
         let (code, out, err) = run(&prog, &["--version"]);
         assert_eq!(
             (code, out.as_str(), err.as_str()),
@@ -84,7 +105,8 @@ fn under_the_references_name_it_answers_as_patchelf() {
 fn under_its_own_name_it_is_formatelf() {
     let version = env!("CARGO_PKG_VERSION");
     for name in ["formatelf", "formatelf-dev", "elftool"] {
-        let prog = named(name);
+        let mut scratch = Scratch::default();
+        let prog = scratch.named(name);
         let (code, out, _) = run(&prog, &["--version"]);
         assert_eq!(
             (code, out.as_str()),

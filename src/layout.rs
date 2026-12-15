@@ -422,53 +422,17 @@ pub fn plan(
     let orig = parser::parse(original)?;
     // A pushed or removed program header (a new PT_GNU_STACK, a dropped
     // ld-cache PT_NOTE) does not grow any section but still changes the table.
-    let orig_phnum = orig.phdrs.len();
-    let phdrs_changed = image.phdrs.len() != orig_phnum;
-    let phdrs_grew = image.phdrs.len() > orig_phnum;
+    let phdrs_grew = image.phdrs.len() > orig.phdrs.len();
     let orig_len = original.len() as u64;
     if grown.is_empty() && (!phdrs_grew || pht_fits_in_place(image)) {
-        if debug {
-            eprintln!("formatelf: no section grew; rewriting in place");
-        }
-        // Removing entries shifts later slots, so the slot-relative
-        // DT_MIPS_RLD_MAP_REL offset can change without any section moving.
-        fixup_mips_rld_map_rel(image);
-        sync_dynamic(image)?;
-        if phdrs_changed {
-            let vaddr = load_at(image, image.ehdr.phoff)
-                .map(|i| image.phdrs[i].vaddr + (image.ehdr.phoff - image.phdrs[i].offset));
-            sync_phdr_segment(image, vaddr, 0);
-        }
-        verify::output(
-            image,
-            orig_len,
-            page_size_for(image, page_size),
-            &touched(image, &orig, Vec::new()),
-        )?;
-        let dead = if no_clobber {
-            Vec::new()
-        } else {
-            // What an op emptied is written as zeros.
-            subtract(
-                &image
-                    .dead
-                    .iter()
-                    .map(|&d| Span::new(d.0, d.1))
-                    .collect::<Vec<_>>(),
-                &live_ranges(image, None),
-            )
-            .into_iter()
-            .map(|s| (s.start, s.end))
-            .collect()
-        };
-        return Ok(serialize::Placement {
-            total: orig_len,
-            dead,
-            ..serialize::Placement::default()
-        });
+        return rewrite_in_place(image, &orig, orig_len, page_size, debug, no_clobber);
     }
     if debug {
-        eprintln!("formatelf: {} section(s) grew; relaying out", grown.len());
+        eprintln!(
+            "{}: {} section(s) grew; relaying out",
+            crate::identity::name(),
+            grown.len()
+        );
     }
     if image.ehdr.e_type != ir::et::DYN && image.ehdr.e_type != ir::et::EXEC {
         return Err(Error::Unsupported(
@@ -498,7 +462,8 @@ pub fn plan(
         }
         if keep_tail {
             eprintln!(
-                "formatelf: warning: no room below the image; inserting the new data before the overlay"
+                "{}: warning: no room below the image; inserting the new data before the overlay",
+                crate::identity::name()
             );
         }
     }
@@ -524,6 +489,60 @@ pub fn write(
     out: &mut dyn std::io::Write,
 ) -> Result<()> {
     serialize::write_placed(image, original, placement, out)
+}
+
+/// [`plan`] without a relayout: nothing grew and the program header table
+/// still fits, so the file keeps its size and every section its place.
+fn rewrite_in_place(
+    image: &mut ElfImage<'_>,
+    orig: &ElfImage<'_>,
+    orig_len: u64,
+    page_size: Option<u64>,
+    debug: bool,
+    no_clobber: bool,
+) -> Result<serialize::Placement> {
+    if debug {
+        eprintln!(
+            "{}: no section grew; rewriting in place",
+            crate::identity::name()
+        );
+    }
+    // Removing entries shifts later slots, so the slot-relative
+    // DT_MIPS_RLD_MAP_REL offset can change without any section moving.
+    fixup_mips_rld_map_rel(image);
+    sync_dynamic(image)?;
+    if image.phdrs.len() != orig.phdrs.len() {
+        let vaddr = load_at(image, image.ehdr.phoff)
+            .map(|i| image.phdrs[i].vaddr + (image.ehdr.phoff - image.phdrs[i].offset));
+        sync_phdr_segment(image, vaddr, 0);
+    }
+    verify::output(
+        image,
+        orig_len,
+        page_size_for(image, page_size),
+        &touched(image, orig, Vec::new()),
+    )?;
+    let dead = if no_clobber {
+        Vec::new()
+    } else {
+        // What an op emptied is written as zeros.
+        subtract(
+            &image
+                .dead
+                .iter()
+                .map(|&d| Span::new(d.0, d.1))
+                .collect::<Vec<_>>(),
+            &live_ranges(image, None),
+        )
+        .into_iter()
+        .map(|s| (s.start, s.end))
+        .collect()
+    };
+    Ok(serialize::Placement {
+        total: orig_len,
+        dead,
+        ..serialize::Placement::default()
+    })
 }
 
 /// [`plan`] followed by [`write`].
@@ -1205,8 +1224,9 @@ fn relayout_shifted(
     );
     if debug {
         eprintln!(
-            "formatelf: shifting the file by {shift:#x}; header LOAD at {header_vaddr:#x} \
+            "{}: shifting the file by {shift:#x}; header LOAD at {header_vaddr:#x} \
              (data {:#x}..{:#x}, first kept {first_kept:#x?}, kept file start {kept_start:#x})",
+            crate::identity::name(),
             ehsize(image),
             region.data_len
         );
@@ -1335,7 +1355,10 @@ fn grow_table(
         Some(table),
     );
     if debug {
-        eprintln!("formatelf: table at {phoff:#x}..{pht_end:#x} moves {relocate:?}");
+        eprintln!(
+            "{}: table at {phoff:#x}..{pht_end:#x} moves {relocate:?}",
+            crate::identity::name()
+        );
     }
     let follows = follow_table(image, &relocate);
     Some(Plan {
@@ -1413,7 +1436,7 @@ fn choose_table_spot(
         spots.push(ehsize(image));
     }
     if debug {
-        eprintln!("formatelf: table spot {spots:?}");
+        eprintln!("{}: table spot {spots:?}", crate::identity::name());
     }
     let mut chosen = None;
     let mut fallback = None;
@@ -1432,6 +1455,28 @@ fn choose_table_spot(
     chosen
         .or(fallback)
         .ok_or_else(|| Error::Unsupported("program header table is not inside any PT_LOAD".into()))
+}
+
+/// The debug log of an append layout's starting point: what grew, and the
+/// region it reclaims.
+fn log_base(image: &ElfImage<'_>, grown: &[usize], base: &[usize], region_start: Option<u64>) {
+    eprintln!(
+        "{}: grew {:?}",
+        crate::identity::name(),
+        section_names(image, grown)
+    );
+    if let Some(start) = region_start {
+        let reclaimed: Vec<usize> = base
+            .iter()
+            .copied()
+            .filter(|i| !grown.contains(i))
+            .collect();
+        eprintln!(
+            "{}: reclaiming the region at {start:#x}: {:?}",
+            crate::identity::name(),
+            section_names(image, &reclaimed)
+        );
+    }
 }
 
 /// Names of `idxs`' sections, for the debug log.
@@ -1537,18 +1582,7 @@ fn relayout_appended(
     let base = base_set(image, grown, region_start);
     drop_emptied_loads(image, &base);
     if debug {
-        eprintln!("formatelf: grew {:?}", section_names(image, grown));
-        if let Some(start) = region_start {
-            let reclaimed: Vec<usize> = base
-                .iter()
-                .copied()
-                .filter(|i| !grown.contains(i))
-                .collect();
-            eprintln!(
-                "formatelf: reclaiming the region at {start:#x}: {:?}",
-                section_names(image, &reclaimed)
-            );
-        }
+        log_base(image, grown, &base, region_start);
     }
     let new_loads = if base.is_empty() {
         0
@@ -1576,10 +1610,15 @@ fn relayout_appended(
     }
     if debug {
         eprintln!(
-            "formatelf: appending {} section(s) past the file end",
+            "{}: appending {} section(s) past the file end",
+            crate::identity::name(),
             relocate.len()
         );
-        eprintln!("formatelf:   {:?}", section_names(image, &relocate));
+        eprintln!(
+            "{}:   {:?}",
+            crate::identity::name(),
+            section_names(image, &relocate)
+        );
     }
 
     let content_end = match (prior.is_some(), overlay) {
@@ -1590,7 +1629,10 @@ fn relayout_appended(
     let align = region_align(image, page);
     let start = round_up(content_end, align);
     if debug {
-        eprintln!("formatelf: new region at {start:#x} (content ends at {content_end:#x})");
+        eprintln!(
+            "{}: new region at {start:#x} (content ends at {content_end:#x})",
+            crate::identity::name()
+        );
     }
     let region = Region::plan(image, relocate.clone(), |_| 0, page);
     let top = image

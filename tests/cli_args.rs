@@ -22,16 +22,16 @@ fn quoted(o: &Output) -> String {
     )
 }
 
-/// The usage text, on stderr, naming the program as it was invoked.
+/// The usage text, on stderr, naming the program as itself.
 #[test]
 fn usage_is_the_references_on_stderr() {
-    let prog = ours().to_str().unwrap();
     for (args, code) in [(vec!["--help"], 0), (vec!["-h"], 0), (vec![], 1)] {
         let o = run(&args);
         assert_eq!(o.status.code(), Some(code), "{}", quoted(&o));
         assert!(o.stdout.is_empty(), "{}", quoted(&o));
         let err = String::from_utf8_lossy(&o.stderr);
-        assert!(err.starts_with(&format!("syntax: {prog}\n")), "{err}");
+        // Named for what it is: formatelf, however cargo spelled its path.
+        assert!(err.starts_with("syntax: formatelf\n"), "{err}");
         assert!(err.ends_with("  [--version]\n  FILENAME...\n"), "{err}");
         // The reference's wording, tabs included, for the entries it describes.
         for line in [

@@ -39,7 +39,7 @@ pub fn apply(
     report: &mut Report,
 ) -> Result<()> {
     if mods.debug {
-        eprintln!("formatelf: applying {op:?}");
+        eprintln!("{}: applying {op:?}", crate::identity::name());
     }
     match op {
         Operation::PrintInterpreter => report.push(interpreter(image)?),

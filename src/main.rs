@@ -3,10 +3,13 @@ use std::process::ExitCode;
 use formatelf::cli::{self, Parsed};
 use formatelf::error::{self, Error};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 fn main() -> ExitCode {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Under the reference's name (a `patchelf` symlink or copy) we answer as
+    // the drop-in we are; under our own, as ourselves.
+    let id = formatelf::identity::from_argv0(raw.first().map_or(std::ffi::OsStr::new(""), |a| a));
+    formatelf::identity::install(id);
+    let me = id.name();
 
     // Multi-call (busybox-style): the auto-patchelf personality is selected by
     // argv[0], so a `auto-formatelf`/`auto-patchelf` symlink dispatches here.
@@ -26,8 +29,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let argv0 = raw.first().cloned().unwrap_or_default();
-    let syntax = || cli::help(&argv0.to_string_lossy());
+    let syntax = || cli::help(me);
     if raw.len() <= 1 {
         eprint!("{}", syntax());
         return ExitCode::FAILURE;
@@ -39,18 +41,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Parsed::Version) => {
-            println!("formatelf {VERSION}");
+            println!("{}", id.version());
             ExitCode::SUCCESS
         }
         Ok(Parsed::Run(args)) => match run(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("formatelf: {e}");
+                eprintln!("{me}: {e}");
                 ExitCode::FAILURE
             }
         },
         Err(e) => {
-            eprintln!("formatelf: {e}");
+            eprintln!("{me}: {e}");
             ExitCode::FAILURE
         }
     }

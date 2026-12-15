@@ -2,6 +2,7 @@ pub mod autoformatelf;
 pub mod cli;
 pub mod codec;
 pub mod error;
+pub mod identity;
 pub mod ir;
 pub mod layout;
 pub mod ldcache;

@@ -364,8 +364,11 @@ fn rebuild_gnu_hash(
     let bloom_off = 16;
     let buckets_off = bloom_off + maskwords * word;
     let table_off = buckets_off + num_buckets * 4;
+    // The header must describe the arrays the section holds; a bucket count
+    // of zero or counts running past the section are a corrupt table, which
+    // the reference refuses to rebuild with these words.
     if num_buckets == 0 || table_off > data.len() {
-        return Ok(None); // empty table: symndx is not meaningful
+        return Err(Error::Parse(".gnu.hash table header out of range".into()));
     }
     // The chain array, one word per hashed symbol, is the table's own count
     // of them. GNU ld emits a table with a symndx but no chain for an

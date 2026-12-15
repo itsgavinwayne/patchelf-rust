@@ -291,6 +291,35 @@ impl ElfImage<'_> {
         !self.dynamic.is_empty()
     }
 
+    /// The dynamic string table as the reference reads it when it looks a
+    /// string up: present, and ending with a NUL (a zero-size table cannot).
+    ///
+    /// # Errors
+    /// No table ("cannot read the dynamic string table"), or one that does
+    /// not end with a NUL ("string table is not NUL-terminated").
+    pub fn dynstr_checked(&self) -> Result<&[u8]> {
+        let tab = self
+            .dynstr()
+            .ok_or_else(|| Error::Missing("cannot read the dynamic string table".into()))?;
+        if tab.last() != Some(&0) {
+            return Err(Error::Parse("string table is not NUL-terminated".into()));
+        }
+        Ok(tab)
+    }
+
+    /// The string at `off` in the dynamic string table `tab` (from
+    /// [`Self::dynstr_checked`]).
+    ///
+    /// # Errors
+    /// An offset at or past the table's end ("string table index out of
+    /// bounds", the reference's message), or one that is not valid UTF-8.
+    pub fn dynstr_str<'t>(&self, tab: &'t [u8], off: u64) -> Result<&'t str> {
+        if usize_at(off) >= tab.len() {
+            return Err(Error::Parse("string table index out of bounds".into()));
+        }
+        cstr(tab, off).ok_or_else(|| Error::Parse("string table entry is not valid UTF-8".into()))
+    }
+
     /// Bytes of the dynamic string table: from the `.dynamic`-linked section
     /// when section headers exist, otherwise the segment-recovered fallback.
     #[must_use]

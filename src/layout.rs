@@ -298,8 +298,11 @@ fn grown_sections(image: &ElfImage<'_>) -> Vec<usize> {
         .collect()
 }
 
+/// The ELF header's size: the class's, whatever `e_ehsize` says (the
+/// reference never reads the field, and a wrong one must not move the
+/// program header table onto the header).
 fn ehsize(image: &ElfImage<'_>) -> u64 {
-    u64::from(image.ehdr.ehsize)
+    codec::ehdr_size(image.enc.class) as u64
 }
 
 fn pht_len(image: &ElfImage<'_>) -> u64 {
@@ -1210,6 +1213,7 @@ fn relayout_shifted(
     }
 
     apply_shift(image, shift, page, f, first_kept, &mut follows);
+    crate::ops::warn_unnamed_sections(image);
 
     let (moves, new_loads) = region.emit(image, 0, header_vaddr, page)?;
     let new_loads_len = new_loads.len();
@@ -1612,6 +1616,7 @@ fn relayout_appended(
     sync_segments(image, &relocate, &follows, None, new_phdrs.len());
     let first_new = image.phdrs.len();
     image.phdrs.extend(new_phdrs);
+    crate::ops::warn_unnamed_sections(image);
 
     fixup_dynamic_addrs(image, &moves);
     sync_dynamic(image)?;

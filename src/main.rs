@@ -107,6 +107,11 @@ fn run(args: &cli::Args) -> error::Result<()> {
         for line in report.lines {
             println!("{line}");
         }
+        // The reference rewrites the symbol tables for any rpath edit, even
+        // one that fits in place, and warns about what it finds there.
+        if mutating && args.ops.iter().any(is_rpath_edit) {
+            formatelf::ops::warn_unnamed_sections(&image);
+        }
         if mutating {
             let dest = args.output.as_ref().unwrap_or(file);
             write_output(&mut image, &data, args, &fd, dest)?;
@@ -157,6 +162,13 @@ fn write_output(
         source: e.error.into(),
     })?;
     Ok(())
+}
+
+fn is_rpath_edit(op: &cli::Operation) -> bool {
+    matches!(
+        op,
+        cli::Operation::SetRpath(_) | cli::Operation::AddRpath(_)
+    )
 }
 
 fn is_read_only(op: &cli::Operation) -> bool {

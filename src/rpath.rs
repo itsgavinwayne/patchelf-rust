@@ -3,28 +3,39 @@
 
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ir::{self, ElfImage, dt};
 use crate::ops::{
     Modifiers, dynstr_section, dynstr_set, needed, require_dynamic, require_dynamic_section,
+    require_terminated,
 };
 
 /// `DT_RUNPATH` takes precedence over the obsolete `DT_RPATH`. A `.dynamic`
 /// without entries reads as an empty rpath, as the reference prints it.
 ///
 /// # Errors
-/// Returns an error if the file has no `.dynamic` at all.
+/// Returns an error if the file has no `.dynamic` at all, or the rpath
+/// entry points past the end of a string table that does not end with a NUL.
 pub fn read(image: &ElfImage<'_>) -> Result<String> {
     require_dynamic_section(image)?;
-    let Some(strtab) = image.dynstr() else {
+    let Some(tab) = image.dynstr() else {
         return Ok(String::new());
     };
-    let get = |off: u64| ir::cstr(strtab, off).unwrap_or_default().to_owned();
+    if tab.last() != Some(&0) {
+        return Err(Error::Parse("string table is not NUL-terminated".into()));
+    }
+    // The reference looks the needed libraries up along with the rpath, and
+    // refuses a file whose names it cannot read (a .dynamic without entries
+    // has none to read).
+    if image.has_dynamic() {
+        needed(image)?;
+    }
+    let get = |off: u64| image.dynstr_str(tab, off).map(str::to_owned);
     let mut rpath = String::new();
     for d in &image.dynamic {
         match d.tag {
-            dt::RUNPATH => return Ok(get(d.val)),
-            dt::RPATH => rpath = get(d.val),
+            dt::RUNPATH => return get(d.val),
+            dt::RPATH => rpath = get(d.val)?,
             dt::NULL => break,
             _ => {}
         }
@@ -112,7 +123,11 @@ fn elf_machine(path: &Path) -> Option<u16> {
 /// when the new value fits, otherwise appends to .dynstr; adds the dynamic
 /// entry when absent. Growth is resolved later by the layout engine.
 pub(crate) fn set(image: &mut ElfImage<'_>, new: &str, force: bool) -> Result<()> {
+    require_terminated(image)?;
     require_dynamic(image)?;
+    // The reference checks the needed libraries' names before it rewrites
+    // the dynamic section.
+    needed(image)?;
     let dynstr_idx = dynstr_section(image)?;
 
     let existing: Vec<usize> = image

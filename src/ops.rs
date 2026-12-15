@@ -336,6 +336,9 @@ fn set_soname(image: &mut ElfImage<'_>, name: &str) -> Result<()> {
     require_dynamic(image)?;
     let dynstr_idx = dynstr_section(image)?;
     let existing = image.dynamic.iter().position(|d| d.tag == dt::SONAME);
+    if existing.is_none() {
+        require_terminated(image)?;
+    }
     let old = existing.map(|i| image.dynamic[i].val);
     let off = dynstr_set(
         image,
@@ -358,6 +361,7 @@ fn set_soname(image: &mut ElfImage<'_>, name: &str) -> Result<()> {
 }
 
 fn add_needed(image: &mut ElfImage<'_>, lib: &str) -> Result<()> {
+    require_terminated(image)?;
     require_dynamic(image)?;
     let dynstr_idx = dynstr_section(image)?;
     let off = dynstr_append(image.section_data[dynstr_idx].to_mut(), lib);
@@ -402,17 +406,20 @@ fn replace_needed(image: &mut ElfImage<'_>, old: &str, new: &str) -> Result<()> 
     // imported from separately from `DT_NEEDED`; the loader matches that name
     // against the objects it loaded, so a stale one breaks version lookup
     // (glibc aborts on it).
-    let records: Vec<(usize, usize)> = verneed_section(image)
-        .into_iter()
-        .flat_map(|v| {
-            let data = &image.section_data[v];
-            verneed_records(data, image.enc.endian)
-                .into_iter()
-                .filter(|&off| naming_old(u64::from(verneed_file(data, image.enc.endian, off))))
-                .map(move |off| (v, off))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    // The version-need records are looked up by name too, so their file
+    // names must be readable whether or not they match.
+    let strtab = image.dynstr_checked()?;
+    let naming_verneed =
+        |off: u32| -> Result<bool> { Ok(image.dynstr_str(strtab, u64::from(off))? == old) };
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    if let Some(v) = verneed_section(image) {
+        for off in verneed_records(&image.section_data[v], image.enc.endian) {
+            let file = verneed_file(&image.section_data[v], image.enc.endian, off);
+            if naming_verneed(file)? {
+                records.push((v, off));
+            }
+        }
+    }
     if needed.is_empty() && records.is_empty() {
         return Ok(());
     }
@@ -514,7 +521,11 @@ fn dyn_insert_front(image: &mut ElfImage<'_>, tag: i64, val: u64) {
 }
 
 fn no_default_lib(image: &mut ElfImage<'_>) -> Result<()> {
+    require_terminated(image)?;
     require_dynamic(image)?;
+    if !image.dynamic.iter().any(|d| d.tag == dt::FLAGS_1) {
+        require_terminated(image)?;
+    }
     match image.dynamic.iter_mut().find(|d| d.tag == dt::FLAGS_1) {
         Some(d) => d.val |= ir::df1::NODEFLIB,
         None => dyn_insert_front(image, dt::FLAGS_1, ir::df1::NODEFLIB),
@@ -523,8 +534,10 @@ fn no_default_lib(image: &mut ElfImage<'_>) -> Result<()> {
 }
 
 fn add_debug_tag(image: &mut ElfImage<'_>) -> Result<()> {
+    require_terminated(image)?;
     require_dynamic(image)?;
     if !image.dynamic.iter().any(|d| d.tag == dt::DEBUG) {
+        require_terminated(image)?;
         dyn_insert_front(image, dt::DEBUG, 0);
     }
     Ok(())
@@ -585,6 +598,69 @@ fn modify_execstack(image: &mut ElfImage<'_>, set: bool) {
     }
 }
 
+/// The ops that add a dynamic entry write it at the `DT_NULL` that ends the
+/// array; without one there is nowhere to write. The message is the
+/// reference's: its write helper fails on such a file in these words, and
+/// scripts match on them.
+pub(crate) fn require_terminated(image: &ElfImage<'_>) -> Result<()> {
+    if image.dynamic.last().is_some_and(|d| d.tag == dt::NULL) {
+        return Ok(());
+    }
+    // An array that is empty because there is no dynamic section at all is
+    // reported as that; one that is empty because the section holds nothing
+    // (or holds entries but no terminator) is the write's failure.
+    let has_section = image.shdrs.iter().any(|s| s.sh_type == sht::DYNAMIC)
+        || image.phdrs.iter().any(|p| p.p_type == ir::pt::DYNAMIC);
+    if image.dynamic.is_empty() && !has_section {
+        Err(Error::Missing("no .dynamic section".into()))
+    } else {
+        Err(Error::Missing(
+            "setSubstr: write extends past end of section".into(),
+        ))
+    }
+}
+
+/// One warning per symbol table entry that names a section without a name,
+/// as the reference prints them when it rewrites the symbol tables: it
+/// renumbers such entries by section name, and an unnamed one cannot be.
+/// We never renumber, so nothing is skipped here; the file is still odd
+/// enough to be told about. `tables` are the symbol tables in index order.
+pub fn warn_unnamed_sections(image: &ElfImage<'_>) {
+    for (i, shndx) in unnamed_section_refs(image) {
+        eprintln!(
+            "warning: symbol table entry refers to an unnamed section (index {shndx}), skipping"
+        );
+        let _ = i;
+    }
+}
+
+/// `(symbol table, section)` for every symbol entry naming a section (by a
+/// plain, non-reserved index) whose name is empty, in table then symbol order.
+#[must_use]
+pub fn unnamed_section_refs(image: &ElfImage<'_>) -> Vec<(usize, u32)> {
+    let mut out = Vec::new();
+    let ptr = if image.enc.class == ir::Class::Elf64 {
+        24
+    } else {
+        16
+    };
+    for (t, s) in image.shdrs.iter().enumerate() {
+        if !matches!(s.sh_type, sht::SYMTAB | sht::DYNSYM) {
+            continue;
+        }
+        for rec in image.section_data[t].chunks_exact(ptr) {
+            let shndx = u32::from(image.enc.endian.read_u16(rec, 6));
+            if shndx == 0 || shndx >= 0xff00 || shndx as usize >= image.shdrs.len() {
+                continue;
+            }
+            if image.section_name(shndx as usize) == Some("") {
+                out.push((t, shndx));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn require_dynamic(image: &ElfImage<'_>) -> Result<()> {
     if image.has_dynamic() {
         Ok(())
@@ -620,10 +696,18 @@ fn interpreter(image: &ElfImage<'_>) -> Result<String> {
 }
 
 /// Value of the first `tag` dynamic entry resolved against `.dynstr`.
-fn dyn_string(image: &ElfImage<'_>, tag: i64) -> Option<String> {
-    let strtab = image.dynstr()?;
-    let entry = image.dynamic.iter().find(|d| d.tag == tag)?;
-    ir::cstr(strtab, entry.val).map(str::to_owned)
+///
+/// # Errors
+/// The string table cannot be read as the reference reads it, or the entry
+/// points past it.
+fn dyn_string(image: &ElfImage<'_>, tag: i64) -> Result<Option<String>> {
+    // The table is read first: a file whose table cannot be read is refused
+    // whether or not it has the entry.
+    let tab = image.dynstr_checked()?;
+    let Some(entry) = image.dynamic.iter().find(|d| d.tag == tag) else {
+        return Ok(None);
+    };
+    Ok(Some(image.dynstr_str(tab, entry.val)?.to_owned()))
 }
 
 /// The `DT_SONAME` of a shared object; `None` for other files and for shared
@@ -636,38 +720,32 @@ fn soname(image: &ElfImage<'_>) -> Result<Option<String>> {
     if image.ehdr.e_type != ir::et::DYN || require_dynamic_section(image).is_err() {
         return Ok(None);
     }
-    if image.dynstr().is_none() {
-        return Err(Error::Missing(
-            "cannot read the dynamic string table".into(),
-        ));
-    }
-    Ok(dyn_string(image, dt::SONAME).filter(|s| !s.is_empty()))
+    Ok(dyn_string(image, dt::SONAME)?.filter(|s| !s.is_empty()))
 }
 
-/// The `DT_NEEDED` libraries, in order.
+/// The `DT_NEEDED` libraries, in order, each name looked up in the string
+/// table as the reference looks names up.
 ///
 /// # Errors
-/// The string table of a listed library cannot be read.
+/// The file has no dynamic entries, or a listed library's name is past the
+/// end of a string table that cannot be read or does not end with a NUL.
 pub fn needed(image: &ElfImage<'_>) -> Result<Vec<String>> {
     require_dynamic(image)?;
-    let Some(strtab) = image.dynstr() else {
-        // Libraries are named by strings; a table that cannot be read while
-        // some are listed is an error, not an empty list.
-        return if image.dynamic.iter().any(|d| d.tag == dt::NEEDED) {
-            Err(Error::Missing(
-                "cannot read the dynamic string table".into(),
-            ))
-        } else {
-            Ok(Vec::new())
-        };
-    };
-    Ok(image
+    let offsets: Vec<u64> = image
         .dynamic
         .iter()
         .take_while(|d| d.tag != dt::NULL)
         .filter(|d| d.tag == dt::NEEDED)
-        .filter_map(|d| ir::cstr(strtab, d.val).map(str::to_owned))
-        .collect())
+        .map(|d| d.val)
+        .collect();
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tab = image.dynstr_checked()?;
+    offsets
+        .iter()
+        .map(|&off| image.dynstr_str(tab, off).map(str::to_owned))
+        .collect()
 }
 
 /// Set or clear `PF_X`, leaving the other flag bits untouched.

@@ -48,23 +48,61 @@ fn narrow(v: u64, field: &str) -> Result<u32> {
         .map_err(|_| Error::Serialize(format!("{field} value {v:#x} overflows 32-bit ELF field")))
 }
 
+/// The reference's wording for a header that is not one, kept for scripts
+/// and users that match on it.
+pub(crate) const MISSING_HEADER: &str = "missing ELF header";
+
+/// Whether the section headers have the class's entry size. Checked when
+/// the section header table is read, after the program header table, as the
+/// reference orders it (upstream's invalid-phdr-issue-64 has both wrong).
+///
+/// # Errors
+/// `e_shentsize` is not the class's section header size while a section
+/// header table is present.
+pub(crate) fn check_shentsize(ehdr: &Ehdr, enc: Encoding) -> Result<()> {
+    if usize::from(ehdr.shentsize) != shdr_size(enc.class)
+        && (ehdr.shoff != 0 || ehdr.shstrndx != 0)
+    {
+        return Err(Error::Parse("section headers have wrong size".into()));
+    }
+    Ok(())
+}
+
 /// Returns the decoded header, its encoding, and the raw `(e_phnum, e_shnum)`
 /// table counts (needed by the parser; not stored in the IR since the
-/// serializer derives them from vector lengths).
+/// serializer derives them from vector lengths). The ident and the entry
+/// sizes are checked as the reference checks them, with its messages.
+///
+/// # Errors
+/// A file shorter than an ELF header or without the magic, an `EI_CLASS`,
+/// `EI_DATA` or `EI_VERSION` it does not know, or entry sizes that do not
+/// match the class.
 pub(crate) fn read_ehdr(data: &[u8]) -> Result<(Ehdr, Encoding, u16, u16)> {
     if data.len() < 16 || &data[..4] != b"\x7fELF" {
-        return Err(Error::Parse("bad ELF magic".into()));
+        return Err(Error::Parse(MISSING_HEADER.into()));
     }
     let class = match data[4] {
         1 => Class::Elf32,
         2 => Class::Elf64,
-        c => return Err(Error::Unsupported(format!("EI_CLASS {c}"))),
+        _ => {
+            return Err(Error::Unsupported(
+                "ELF executable is not 32 or 64 bit".into(),
+            ));
+        }
     };
     let endian = match data[5] {
         1 => Endian::Little,
         2 => Endian::Big,
-        d => return Err(Error::Unsupported(format!("EI_DATA {d}"))),
+        // The reference reads the byte order before it looks at the type,
+        // and reports an unknown one under its "wrong type" message.
+        _ => return Err(Error::Unsupported("wrong ELF type".into())),
     };
+    if data[6] != 1 {
+        return Err(Error::Unsupported("unsupported ELF version".into()));
+    }
+    if data.len() < ehdr_size(class) {
+        return Err(Error::Parse(MISSING_HEADER.into()));
+    }
     let e = endianness(endian);
     let mut ident = [0u8; 16];
     ident.copy_from_slice(&data[..16]);
@@ -111,6 +149,9 @@ pub(crate) fn read_ehdr(data: &[u8]) -> Result<(Ehdr, Encoding, u16, u16)> {
         }
     };
 
+    if usize::from(ehdr.phentsize) != phdr_size(class) && phnum != 0 {
+        return Err(Error::Parse("program headers have wrong size".into()));
+    }
     Ok((ehdr, Encoding { class, endian }, phnum, shnum))
 }
 
@@ -391,6 +432,14 @@ pub fn write_dyn(enc: Encoding, d: &DynEntry, out: &mut Vec<u8>) -> Result<()> {
 }
 
 #[must_use]
+pub fn ehdr_size(class: Class) -> usize {
+    match class {
+        Class::Elf64 => core::mem::size_of::<elf::FileHeader64<Endianness>>(),
+        Class::Elf32 => core::mem::size_of::<elf::FileHeader32<Endianness>>(),
+    }
+}
+
+#[must_use]
 pub fn phdr_size(class: Class) -> usize {
     match class {
         Class::Elf64 => core::mem::size_of::<elf::ProgramHeader64<Endianness>>(),
@@ -447,6 +496,7 @@ mod tests {
         ident[..4].copy_from_slice(b"\x7fELF");
         ident[4] = 2; // ELFCLASS64
         ident[5] = 1; // little-endian
+        ident[6] = 1; // EV_CURRENT, as any ELF file has it
         let h = Ehdr {
             e_type: 2,
             machine: 62,

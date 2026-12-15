@@ -385,11 +385,6 @@ fn set_align(data: &mut [u8], at: usize, v: u64) {
     data[at + 48..at + 56].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Overwrite the `p_flags` of program header `idx`.
-fn set_flags(data: &mut [u8], at: usize, flags: u32) {
-    data[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
-}
-
 /// Delete every program header but the ones listed in `keep` (their current
 /// indices), in place: the survivors move up within the table and `e_phnum`
 /// shrinks, leaving the rest of the file (and the dead bytes behind the table)
@@ -453,50 +448,6 @@ fn huge_load_alignment_is_ignored() {
         );
         assert_runs(&file);
     }
-}
-
-/// A relayout the engine refuses must leave the input untouched and create no
-/// temporary file. The trigger here is the verifier: a writable+executable
-/// `PT_LOAD` is rejected before anything is written.
-#[test]
-fn refused_relayout_leaves_no_temp_file() {
-    if !zig_available() {
-        return;
-    }
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("invariants-refused");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("bin");
-    fixtures::copy_to(&fixtures::sample("exe-dyn-le"), &file);
-
-    let mut data = std::fs::read(&file).unwrap();
-    let img = parser::parse(&data).unwrap();
-    let text = img
-        .phdrs
-        .iter()
-        .position(|p| p.p_type == pt::LOAD && p.flags & pf::X != 0)
-        .unwrap();
-    let at = phdr_at(&img, text);
-    drop(img);
-    set_flags(&mut data, at, pf::R | pf::W | pf::X);
-    std::fs::write(&file, &data).unwrap();
-
-    let out = Command::new(ours())
-        .args(["--set-rpath", "/x"])
-        .arg(&file)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "a W+X LOAD must be refused");
-    assert_eq!(std::fs::read(&file).unwrap(), data, "input was modified");
-    let entries: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(
-        entries,
-        vec![std::ffi::OsString::from("bin")],
-        "temporary file left behind"
-    );
 }
 
 /// Growing only the program header table (`--set-execstack` adding

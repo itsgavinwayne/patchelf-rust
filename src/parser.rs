@@ -175,14 +175,23 @@ fn read_dynamic(
     phdrs: &[Phdr],
 ) -> Result<Vec<DynEntry>> {
     let dsize = codec::dyn_size(enc.class) as u64;
-    if let Some(dyn_sh) = shdrs.iter().find(|s| s.sh_type == sht::DYNAMIC) {
+    // `strip --only-keep-debug` keeps the section header but turns it into
+    // SHT_NOBITS: there are no entries to read, and the file still parses.
+    if let Some(dyn_sh) = shdrs
+        .iter()
+        .find(|s| s.sh_type == sht::DYNAMIC && s.sh_type != sht::NOBITS)
+    {
         if dyn_sh.size % dsize != 0 {
             return Err(Error::Parse("malformed .dynamic".into()));
         }
         return read_dyn_array(data, enc, dyn_sh.offset, dyn_sh.size);
     }
-    // Stripped section headers: fall back to the PT_DYNAMIC segment.
-    if let Some(p) = phdrs.iter().find(|p| p.p_type == pt::DYNAMIC) {
+    // Stripped section headers: fall back to the PT_DYNAMIC segment (which a
+    // debug file carries with no bytes).
+    if let Some(p) = phdrs
+        .iter()
+        .find(|p| p.p_type == pt::DYNAMIC && p.filesz != 0)
+    {
         return read_dyn_array(data, enc, p.offset, p.filesz);
     }
     Ok(Vec::new())

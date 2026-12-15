@@ -45,7 +45,7 @@ pub fn apply(
         Operation::PrintInterpreter => report.push(interpreter(image)?),
         Operation::PrintOsAbi => report.push(os_abi_name(image.ehdr.os_abi)),
         Operation::PrintSoname => {
-            if let Some(s) = soname(image) {
+            if let Some(s) = soname(image)? {
                 report.push(s);
             }
         }
@@ -399,6 +399,20 @@ pub(crate) fn require_dynamic(image: &ElfImage<'_>) -> Result<()> {
     }
 }
 
+/// Like [`require_dynamic`], satisfied by a `.dynamic` section or segment with
+/// no entries in it (a `strip --only-keep-debug` file): reading works on
+/// those, printing nothing, where editing has nothing to edit.
+pub(crate) fn require_dynamic_section(image: &ElfImage<'_>) -> Result<()> {
+    if image.has_dynamic()
+        || image.shdrs.iter().any(|s| s.sh_type == sht::DYNAMIC)
+        || image.phdrs.iter().any(|p| p.p_type == ir::pt::DYNAMIC)
+    {
+        Ok(())
+    } else {
+        Err(Error::Missing("no .dynamic section".into()))
+    }
+}
+
 fn interpreter(image: &ElfImage<'_>) -> Result<String> {
     let bytes = match image.find_section(".interp") {
         Some(idx) => &image.section_data[idx],
@@ -418,17 +432,36 @@ fn dyn_string(image: &ElfImage<'_>, tag: i64) -> Option<String> {
     ir::cstr(strtab, entry.val).map(str::to_owned)
 }
 
-fn soname(image: &ElfImage<'_>) -> Option<String> {
-    if image.ehdr.e_type != ir::et::DYN {
-        return None;
+/// The `DT_SONAME` of a shared object; `None` for other files and for shared
+/// objects without dynamic entries.
+///
+/// # Errors
+/// A shared object with a `.dynamic` whose string table cannot be read is an
+/// error, as it is for the reference.
+fn soname(image: &ElfImage<'_>) -> Result<Option<String>> {
+    if image.ehdr.e_type != ir::et::DYN || require_dynamic_section(image).is_err() {
+        return Ok(None);
     }
-    dyn_string(image, dt::SONAME).filter(|s| !s.is_empty())
+    if image.dynstr().is_none() {
+        return Err(Error::Missing(
+            "cannot read the dynamic string table".into(),
+        ));
+    }
+    Ok(dyn_string(image, dt::SONAME).filter(|s| !s.is_empty()))
 }
 
 pub(crate) fn needed(image: &ElfImage<'_>) -> Result<Vec<String>> {
     require_dynamic(image)?;
     let Some(strtab) = image.dynstr() else {
-        return Ok(Vec::new());
+        // Libraries are named by strings; a table that cannot be read while
+        // some are listed is an error, not an empty list.
+        return if image.dynamic.iter().any(|d| d.tag == dt::NEEDED) {
+            Err(Error::Missing(
+                "cannot read the dynamic string table".into(),
+            ))
+        } else {
+            Ok(Vec::new())
+        };
     };
     Ok(image
         .dynamic

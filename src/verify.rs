@@ -1,11 +1,35 @@
 //! Loadable-ELF invariants checked on the finalized image before writing, so
 //! layout bugs surface as errors instead of silently corrupt binaries.
+//!
+//! Two scopes. [`run`] checks everything, and is what the tests hold our
+//! outputs to. [`output`] is what the engine runs before writing: an input's
+//! own properties are accepted as they are (an old toolchain's writable and
+//! executable segment, segments that are not page-congruent, an entry point
+//! outside any executable segment, a `.dynamic` that `strip --only-keep-debug`
+//! turned into `SHT_NOBITS`), because rewriting the file does not make them
+//! worse and refusing it helps nobody; what it validates is what the engine
+//! itself laid down, plus the invariants that must hold for the file to be
+//! parsed and loaded at all: the header tables and segments inside the file,
+//! the program header table mapped, the dynamic pointers inside a segment.
 
 use crate::error::{Error, Result};
 use crate::ir::{ElfImage, Phdr, dt, et, pf, pt, sht};
 
 fn fail(msg: impl Into<String>) -> Error {
     Error::Constraint(msg.into())
+}
+
+/// What the engine changed, and so what [`output`] holds it to.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Touched {
+    /// Positions in `phdrs` of the `PT_LOAD`s the engine added.
+    pub new_loads: Vec<usize>,
+    /// The interpreter path was rewritten, or its section moved.
+    pub interp: bool,
+    /// The entry point was changed.
+    pub entry: bool,
+    /// The dynamic section or segment, its entries, or `.dynstr` changed.
+    pub dynamic: bool,
 }
 
 /// Dynamic tags whose value is a virtual address, not a size, string offset, or
@@ -41,13 +65,27 @@ pub fn run(image: &ElfImage<'_>, total: u64) -> Result<()> {
 /// overrides the architecture default). It caps the congruence modulus: a
 /// segment shifted by whole pages of that size is what the kernel maps.
 pub(crate) fn run_with_page(image: &ElfImage<'_>, total: u64, page: u64) -> Result<()> {
-    let loads: Vec<_> = image
-        .phdrs
-        .iter()
-        .filter(|p| p.p_type == pt::LOAD)
-        .collect();
+    let touched = Touched {
+        new_loads: load_indices(image),
+        interp: true,
+        entry: true,
+        dynamic: true,
+    };
+    output(image, total, page, &touched)
+}
 
-    for p in &image.phdrs {
+/// The engine's check before writing: the invariants of [`run`], limited for
+/// the segments and fields the input carried to those that must hold for any
+/// file. `touched` names what changed (see [`Touched`]); everything else is
+/// the input's, taken as given.
+///
+/// # Errors
+/// Returns an error if what the engine wrote, or the file as a whole, violates
+/// a structural invariant the loader relies on.
+pub(crate) fn output(image: &ElfImage<'_>, total: u64, page: u64, touched: &Touched) -> Result<()> {
+    let new: Vec<&Phdr> = touched.new_loads.iter().map(|&i| &image.phdrs[i]).collect();
+
+    for p in &new {
         // p_align must be 0, 1, or a power of two; the loader takes it modulo.
         if p.align > 1 && !p.align.is_power_of_two() {
             return Err(fail("program header alignment is not a power of two"));
@@ -59,7 +97,7 @@ pub(crate) fn run_with_page(image: &ElfImage<'_>, total: u64, page: u64) -> Resu
     // and may be larger (x86_64's 2 MiB max-page-size); the layout engine shifts
     // by whole pages, so it is not the modulus here. A smaller `p_align` on an
     // architecture with larger pages is honoured as-is.
-    for p in &loads {
+    for p in &new {
         let modulus = p.align.max(1).min(page);
         if p.vaddr % modulus != p.offset % modulus {
             return Err(fail("PT_LOAD offset/vaddr not page-congruent"));
@@ -72,17 +110,37 @@ pub(crate) fn run_with_page(image: &ElfImage<'_>, total: u64, page: u64) -> Resu
         }
     }
 
-    // PT_LOAD virtual address ranges must not overlap.
-    let mut ranges: Vec<(u64, u64)> = loads
+    // A new segment must not overlap any other in memory, and an address
+    // range that runs past the end of the address space cannot be mapped by
+    // anyone.
+    let overflows = |p: &Phdr| p.vaddr.checked_add(p.memsz).is_none();
+    if let Some(p) = image
+        .phdrs
         .iter()
-        .map(|p| (p.vaddr, p.vaddr.saturating_add(p.memsz)))
-        .collect();
-    ranges.sort_by_key(|r| r.0);
-    for w in ranges.windows(2) {
-        if w[0].1 > w[1].0 {
-            return Err(fail("PT_LOAD segments overlap in memory"));
+        .find(|p| p.p_type == pt::LOAD && overflows(p))
+    {
+        return Err(fail(format!(
+            "PT_LOAD at {:#x} with memory size {:#x} overflows the address space",
+            p.vaddr, p.memsz
+        )));
+    }
+    for (i, n) in touched.new_loads.iter().map(|&i| (i, &image.phdrs[i])) {
+        let range = load_span(n);
+        if image
+            .phdrs
+            .iter()
+            .enumerate()
+            .any(|(j, p)| j != i && p.p_type == pt::LOAD && overlaps(range, load_span(p)))
+        {
+            return Err(fail("a new PT_LOAD overlaps another segment in memory"));
         }
     }
+
+    let loads: Vec<_> = image
+        .phdrs
+        .iter()
+        .filter(|p| p.p_type == pt::LOAD)
+        .collect();
 
     // The program header table must live inside some PT_LOAD.
     let pht_end = image
@@ -99,11 +157,35 @@ pub(crate) fn run_with_page(image: &ElfImage<'_>, total: u64, page: u64) -> Resu
     phdr_anchor(image, &loads)?;
     file_bounds(image, total)?;
     section_links(image)?;
-    interp(image, &loads)?;
-    entry(image, &loads)?;
-    dynamic_consistency(image)?;
+    if touched.interp {
+        interp(image, &loads)?;
+    }
+    if touched.entry {
+        entry(image, &loads)?;
+    }
+    if touched.dynamic {
+        dynamic_consistency(image)?;
+    }
     dynamic_addrs(image, &loads)?;
     Ok(())
+}
+
+fn load_indices(image: &ElfImage<'_>) -> Vec<usize> {
+    image
+        .phdrs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.p_type == pt::LOAD)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn load_span(p: &Phdr) -> (u64, u64) {
+    (p.vaddr, p.vaddr.saturating_add(p.memsz))
+}
+
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
 }
 
 /// Nothing a header references may extend past the file we are about to write.
@@ -262,7 +344,9 @@ fn phdr_anchor(image: &ElfImage<'_>, loads: &[&Phdr]) -> Result<()> {
 
 /// Cross-check the dynamic array against the sections and segments it must
 /// agree with. These caught a real bug where `DT_STRTAB` kept pointing at the
-/// pre-relayout .dynstr address.
+/// pre-relayout .dynstr address. Run once the engine moved or rewrote any of
+/// them; an input's own disagreement between `PT_DYNAMIC` and `.dynamic` (a
+/// linker script's empty segment) is not ours to judge.
 fn dynamic_consistency(image: &ElfImage<'_>) -> Result<()> {
     let dval = |tag: i64| image.dynamic.iter().find(|d| d.tag == tag).map(|d| d.val);
 

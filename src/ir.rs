@@ -131,7 +131,7 @@ pub struct Shdr {
     pub entsize: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DynEntry {
     pub tag: i64,
     pub val: u64,

@@ -94,9 +94,8 @@ fn load_span(p: &Phdr) -> Span {
 /// headers, sections and segments describe, found by seeking back from EOF
 /// (self-extracting archives, `bun build --compile` output). Zero padding,
 /// such as the byte the append layout adds for readelf, does not count.
-fn overlay_start(original: &[u8]) -> Result<Option<u64>> {
-    let image = parser::parse(original)?;
-    let pht_end = pht_span(&image).end;
+fn overlay_start(image: &ElfImage<'_>, original: &[u8]) -> Option<u64> {
+    let pht_end = pht_span(image).end;
     let sht_end = image
         .ehdr
         .shoff
@@ -114,9 +113,8 @@ fn overlay_start(original: &[u8]) -> Result<Option<u64>> {
         .chain(segments)
         .fold(pht_end.max(sht_end), u64::max);
     let tail = usize::try_from(end).ok().and_then(|e| original.get(e..));
-    Ok(tail
-        .is_some_and(|t| t.iter().any(|&b| b != 0))
-        .then_some(end))
+    tail.is_some_and(|t| t.iter().any(|&b| b != 0))
+        .then_some(end)
 }
 
 fn round_up(v: u64, align: u64) -> u64 {
@@ -285,9 +283,11 @@ pub fn plan(
         )));
     }
     let grown = grown_sections(image);
+    // The file as it was, for what the relayout is about to change.
+    let orig = parser::parse(original)?;
     // A pushed program header (e.g. a new PT_GNU_STACK) does not grow any
     // section but still needs room for the table.
-    let orig_phnum = codec::read_ehdr(original)?.2 as usize;
+    let orig_phnum = orig.phdrs.len();
     let phdrs_grew = image.phdrs.len() > orig_phnum;
     let orig_len = original.len() as u64;
     if grown.is_empty() && (!phdrs_grew || pht_fits_in_place(image)) {
@@ -303,7 +303,12 @@ pub fn plan(
                 .map(|i| image.phdrs[i].vaddr + (image.ehdr.phoff - image.phdrs[i].offset));
             sync_phdr_segment(image, vaddr, 0);
         }
-        verify::run(image, orig_len)?;
+        verify::output(
+            image,
+            orig_len,
+            page_size_for(image, page_size),
+            &touched(image, &orig, Vec::new()),
+        )?;
         return Ok(serialize::Placement {
             total: orig_len,
             ..serialize::Placement::default()
@@ -318,7 +323,7 @@ pub fn plan(
         ));
     }
     // Checked on the file as read: ops may already have added headers.
-    let overlay = overlay_start(original)?;
+    let overlay = overlay_start(&orig, original);
     let keep_tail = overlay.is_some();
     let bun = image.find_section(".bun").is_some();
     if keep_tail || bun || image.ehdr.e_type == ir::et::EXEC {
@@ -327,6 +332,7 @@ pub fn plan(
         let mut shifted = image.clone();
         if let Some(placement) = relayout_shifted(
             &mut shifted,
+            &orig,
             original,
             &grown,
             page_size,
@@ -345,6 +351,7 @@ pub fn plan(
     }
     relayout_appended(
         image,
+        &orig,
         original,
         &grown,
         page_size,
@@ -380,6 +387,44 @@ pub fn finalize(
 ) -> Result<()> {
     let placement = plan(image, original, page_size, debug, no_clobber)?;
     write(image, original, &placement, out)
+}
+
+/// What a relayout of `image` (once `orig`) changed, for the output check:
+/// the segments it added, whether the interpreter path was rewritten or its
+/// section moved, whether the entry point moved, and whether anything of the
+/// dynamic section, its segment, its entries or `.dynstr` changed.
+fn touched(image: &ElfImage<'_>, orig: &ElfImage<'_>, new_loads: Vec<usize>) -> verify::Touched {
+    let interp = image
+        .find_section(".interp")
+        .zip(orig.find_section(".interp"))
+        .is_some_and(|(i, o)| {
+            image.shdrs[i].offset != orig.shdrs[o].offset
+                || image.section_data[i] != orig.section_data[o]
+        });
+    let moved = |name: &str| {
+        image
+            .find_section(name)
+            .zip(orig.find_section(name))
+            .is_some_and(|(i, o)| {
+                image.shdrs[i].offset != orig.shdrs[o].offset
+                    || image.shdrs[i].addr != orig.shdrs[o].addr
+            })
+    };
+    let dyn_seg = |img: &ElfImage<'_>| {
+        img.phdrs
+            .iter()
+            .find(|p| p.p_type == ir::pt::DYNAMIC)
+            .map(|p| (p.offset, p.vaddr, p.filesz))
+    };
+    verify::Touched {
+        new_loads,
+        interp,
+        entry: image.ehdr.entry != orig.ehdr.entry,
+        dynamic: moved(".dynamic")
+            || moved(".dynstr")
+            || dyn_seg(image) != dyn_seg(orig)
+            || image.dynamic != orig.dynamic,
+    }
 }
 
 /// An appended region an earlier run created, to be reused rather than added to.
@@ -893,6 +938,7 @@ fn plan_shift(
 #[allow(clippy::too_many_arguments)]
 fn relayout_shifted(
     image: &mut ElfImage<'_>,
+    orig: &ElfImage<'_>,
     original: &[u8],
     grown: &[usize],
     page_size: Option<u64>,
@@ -963,12 +1009,13 @@ fn relayout_shifted(
     apply_shift(image, shift, page, f, first_kept, &mut follows);
 
     let (moves, new_loads) = region.emit(image, 0, header_vaddr, page)?;
+    let new_loads_len = new_loads.len();
     sync_segments(
         image,
         &relocate,
         &follows,
         Some(header_vaddr.saturating_add(ehsize(image))),
-        new_loads.len(),
+        new_loads_len,
     );
     // The header LOAD has the lowest address and the kernel walks LOADs in
     // order to lay out BSS, so the new segments go ahead of every other LOAD.
@@ -978,6 +1025,7 @@ fn relayout_shifted(
         .position(|p| p.p_type == ir::pt::LOAD)
         .unwrap_or(image.phdrs.len());
     image.phdrs.splice(at..at, new_loads);
+    let new_loads: Vec<usize> = (at..at + new_loads_len).collect();
 
     // The section header table ends the file, unless an overlay must stay last:
     // then it goes into the header LOAD, behind the program header table.
@@ -993,7 +1041,7 @@ fn relayout_shifted(
     sync_dynamic(image)?;
     check_total(image, orig_len, &relocate, total, page)?;
 
-    verify::run_with_page(image, total, page)?;
+    verify::output(image, total, page, &touched(image, orig, new_loads))?;
     Ok(Some(serialize::Placement {
         total,
         shift,
@@ -1270,8 +1318,10 @@ fn settle_table(
 /// Append layout (see module doc). `overlay` is where a trailing overlay
 /// starts, if any: it is rewritten at the end of the output, after the new
 /// region and the section header table.
+#[allow(clippy::too_many_arguments)]
 fn relayout_appended(
     image: &mut ElfImage<'_>,
+    orig: &ElfImage<'_>,
     original: &[u8],
     grown: &[usize],
     page_size: Option<u64>,
@@ -1321,7 +1371,7 @@ fn relayout_appended(
     if relocate.is_empty() {
         sync_segments(image, &relocate, &follows, table_vaddr, 0);
         sync_dynamic(image)?;
-        verify::run_with_page(image, orig_len, page)?;
+        verify::output(image, orig_len, page, &touched(image, orig, Vec::new()))?;
         return Ok(serialize::Placement {
             total: orig_len,
             ..serialize::Placement::default()
@@ -1366,13 +1416,17 @@ fn relayout_appended(
 
     let (moves, new_phdrs) = region.emit(image, start, vaddr, align)?;
     sync_segments(image, &relocate, &follows, None, new_phdrs.len());
+    let first_new = image.phdrs.len();
     image.phdrs.extend(new_phdrs);
 
     fixup_dynamic_addrs(image, &moves);
     sync_dynamic(image)?;
     check_total(image, orig_len, &relocate, total, page)?;
 
-    verify::run_with_page(image, total, page)?;
+    let new_loads = (first_new..image.phdrs.len())
+        .filter(|&i| image.phdrs[i].p_type == ir::pt::LOAD)
+        .collect();
+    verify::output(image, total, page, &touched(image, orig, new_loads))?;
     Ok(serialize::Placement {
         total,
         shift: 0,

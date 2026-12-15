@@ -5,14 +5,17 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::ir::{self, ElfImage, dt};
-use crate::ops::{Modifiers, dynstr_section, dynstr_set, needed, require_dynamic};
+use crate::ops::{
+    Modifiers, dynstr_section, dynstr_set, needed, require_dynamic, require_dynamic_section,
+};
 
-/// `DT_RUNPATH` takes precedence over the obsolete `DT_RPATH`.
+/// `DT_RUNPATH` takes precedence over the obsolete `DT_RPATH`. A `.dynamic`
+/// without entries reads as an empty rpath, as the reference prints it.
 ///
 /// # Errors
-/// Returns an error if the dynamic string table cannot be read.
+/// Returns an error if the file has no `.dynamic` at all.
 pub fn read(image: &ElfImage<'_>) -> Result<String> {
-    require_dynamic(image)?;
+    require_dynamic_section(image)?;
     let Some(strtab) = image.dynstr() else {
         return Ok(String::new());
     };

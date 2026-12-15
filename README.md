@@ -6,9 +6,16 @@ shared libraries.
 
 It is CLI-compatible with patchelf and the Nix package installs a `patchelf`
 symlink, so it works as a drop-in replacement. Invoked under that name
-(anything whose `argv[0]` is `patchelf`), it answers as the drop-in it is:
-`--version` prints `patchelf 0.19.3-compatible (formatelf 0.2.2)`, and the
-usage and the messages say `patchelf`. Under its own name it says formatelf.
+(anything whose `argv[0]` is `patchelf` or `patchelf-<version>`), it answers
+as the drop-in it is: `--version` prints `patchelf 0.19.3-compatible
+(formatelf 0.2.2)`, and the usage and the messages say `patchelf`. Under its
+own name it says formatelf.
+
+The command line follows patchelf's conventions: only an option spelled
+exactly as listed is one, and every other word names a file. The
+`auto-formatelf` personality (any `argv[0]` starting with `auto-`, the Nix
+hook's) is a different command line with its own conventions: it takes
+`--option=value` and a `--` terminator, and refuses unknown options.
 
 ## Install
 
@@ -70,7 +77,9 @@ cargo clippy --tests
 
 Tests build their own ELF fixtures with `zig cc` on demand (no binaries are
 committed). The differential tests compare output byte-for-byte against a
-reference patchelf; they skip themselves when `zig` or the reference is absent.
+reference patchelf, built from `patchelf-ref.nix` and named by
+`PATCHELF_REFERENCE`; they skip themselves, saying so on stderr, when `zig`
+or the reference is absent.
 `PATCHELF_REFERENCE` overrides the reference binary's path.
 
 ### Fuzzing

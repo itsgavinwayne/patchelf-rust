@@ -3,7 +3,7 @@
 
 mod fixtures;
 
-use fixtures::{assert_dynstr_synced, assert_runs, copy, guard, out, patch, sample};
+use fixtures::{assert_dynstr_synced, assert_runs, copy, copy_from, guard, out, patch, sample};
 use std::path::Path;
 use std::process::Command;
 
@@ -444,6 +444,111 @@ fn repeated_patching_reuses_the_appended_region() {
     assert_runs(&bin);
 }
 
+/// The loader's GNU hash lookup, walked by hand: bucket by `hash % nbuckets`,
+/// then the chain while the low bit of each word (the end-of-chain mark)
+/// is clear, comparing the full hash and finally the name.
+fn gnu_lookup(dynsym: &[u8], dynstr: &[u8], gnu_hash: &[u8], name: &str) -> Option<usize> {
+    let u32_at = |o: usize| u32::from_le_bytes(gnu_hash[o..o + 4].try_into().unwrap());
+    let (nbuckets, symndx, maskwords) =
+        (u32_at(0) as usize, u32_at(4) as usize, u32_at(8) as usize);
+    let buckets_off = 16 + maskwords * 8;
+    let chain_off = buckets_off + nbuckets * 4;
+    let mut h = 5381u32;
+    for c in name.bytes() {
+        h = h.wrapping_mul(33).wrapping_add(u32::from(c));
+    }
+    let mut i = u32_at(buckets_off + (h as usize % nbuckets) * 4) as usize;
+    if i < symndx {
+        return None;
+    }
+    loop {
+        let word = u32_at(chain_off + (i - symndx) * 4);
+        if word | 1 == h | 1 {
+            let st_name = u32::from_le_bytes(dynsym[i * 24..i * 24 + 4].try_into().unwrap());
+            if formatelf::ir::cstr(dynstr, u64::from(st_name)) == Some(name) {
+                return Some(i);
+            }
+        }
+        if word & 1 != 0 {
+            return None;
+        }
+        i += 1;
+    }
+}
+
+/// The `SysV` hash lookup for comparison.
+fn sysv_lookup(dynsym: &[u8], dynstr: &[u8], hash: &[u8], name: &str) -> Option<usize> {
+    let u32_at = |o: usize| u32::from_le_bytes(hash[o..o + 4].try_into().unwrap());
+    let nbucket = u32_at(0) as usize;
+    let nchain = u32_at(4) as usize;
+    let first = dynsym.len() / 24 - nchain;
+    let mut h = 0u32;
+    for c in name.bytes() {
+        h = (h << 4).wrapping_add(u32::from(c));
+        let g = h & 0xf000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    let mut i = u32_at(8 + (h as usize % nbucket) * 4) as usize;
+    while i != 0 {
+        let st_name = u32::from_le_bytes(dynsym[i * 24..i * 24 + 4].try_into().unwrap());
+        if formatelf::ir::cstr(dynstr, u64::from(st_name)) == Some(name) {
+            return Some(i);
+        }
+        i = u32_at(8 + nbucket * 4 + (i - first) * 4) as usize;
+    }
+    None
+}
+
+/// Panic naming the first position where `a` and `b` differ.
+fn first_difference<T: PartialEq + std::fmt::Debug>(a: &[T], b: &[T], what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}: record counts differ");
+    if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+        panic!(
+            "{what}: record {i} differs\n  ours: {:?}\n  ref:  {:?}",
+            a[i], b[i]
+        );
+    }
+}
+
+/// Name and record of every dynamic symbol of `img`, with `st_shndx` replaced
+/// by the name of the section it points to ("UNDEF" for `SHN_UNDEF`), so two
+/// outputs that number their sections differently still compare equal.
+fn dynsym_records(img: &formatelf::ir::ElfImage<'_>) -> Vec<(String, Vec<u8>, String)> {
+    let i = img.find_section(".dynsym").unwrap();
+    let dynstr = img.dynstr().unwrap();
+    img.section_data[i]
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .map(|rec| {
+            let st_name = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+            let shndx = u16::from_le_bytes(rec[6..8].try_into().unwrap()) as usize;
+            let mut masked = rec.to_vec();
+            masked[6..8].fill(0);
+            let section = match shndx {
+                0 => "UNDEF".to_string(),
+                n => img.section_name(n).unwrap_or("?").to_string(),
+            };
+            (
+                formatelf::ir::cstr(dynstr, u64::from(st_name))
+                    .unwrap()
+                    .to_owned(),
+                masked,
+                section,
+            )
+        })
+        .collect()
+}
+
+/// Renaming must rebuild the GNU and `SysV` hash tables, the version array and
+/// the relocation indices over a symbol table grouped by bucket, byte for byte
+/// as the reference does. The one tolerated difference is `st_shndx`: the
+/// reference moves the sections it relocates to the end of the section header
+/// table, renumbering every section after them, while we keep the input's
+/// order; symbols must still name the same sections.
 #[test]
 fn rename_dynamic_symbols_matches_reference() {
     let Some(reference) = guard() else { return };
@@ -483,14 +588,122 @@ fn rename_dynamic_symbols_matches_reference() {
     let a = formatelf::parser::parse(&a_buf).unwrap();
     let b_buf = std::fs::read(&theirs).unwrap();
     let b = formatelf::parser::parse(&b_buf).unwrap();
-    for sec in [".dynsym", ".gnu.hash", ".hash", ".gnu.version", ".dynstr"] {
-        if let (Some(i), Some(j)) = (a.find_section(sec), b.find_section(sec)) {
-            assert_eq!(
-                a.section_data[i], b.section_data[j],
-                "{sec} differs from reference"
-            );
-        }
+    for sec in [".gnu.hash", ".hash", ".gnu.version", ".dynstr"] {
+        let (i, j) = (a.find_section(sec).unwrap(), b.find_section(sec).unwrap());
+        assert_eq!(
+            a.section_data[i], b.section_data[j],
+            "{sec} differs from reference"
+        );
     }
+    assert_eq!(
+        dynsym_records(&a),
+        dynsym_records(&b),
+        ".dynsym differs from reference"
+    );
+
+    // Both hash tables must find every hashed symbol under its new name, and
+    // the old name, by name and by position alike.
+    let names: Vec<String> = dynsym_records(&a).into_iter().map(|(n, _, _)| n).collect();
+    let (ds, st, gh, sh) = (
+        &a.section_data[a.find_section(".dynsym").unwrap()],
+        a.dynstr().unwrap(),
+        &a.section_data[a.find_section(".gnu.hash").unwrap()],
+        &a.section_data[a.find_section(".hash").unwrap()],
+    );
+    let symndx = u32::from_le_bytes(gh[4..8].try_into().unwrap()) as usize;
+    let nchain = u32::from_le_bytes(sh[4..8].try_into().unwrap()) as usize;
+    assert!(names.iter().any(|n| n == &format!("{name}_renamed")));
+    assert!(!names.iter().any(|n| n == &name));
+    for (i, n) in names.iter().enumerate() {
+        if n.is_empty() {
+            continue;
+        }
+        if i >= symndx {
+            assert_eq!(gnu_lookup(ds, st, gh, n), Some(i), "GNU lookup of {n}");
+        }
+        if i >= names.len() - nchain {
+            assert_eq!(sysv_lookup(ds, st, sh, n), Some(i), "SysV lookup of {n}");
+        }
+        assert_eq!(gnu_lookup(ds, st, gh, &format!("{n}_no_such_symbol")), None);
+    }
+}
+
+/// GNU ld emits a `.gnu.hash` with a `symndx` but no chain array for an
+/// executable that exports nothing (upstream's many-syms-main). Renaming its
+/// symbols rewrites the names and leaves the empty table, the symbol order and
+/// the version array alone, as the reference does; it used to panic writing
+/// the first chain word.
+#[test]
+fn rename_symbols_on_an_empty_gnu_hash_keeps_it_empty() {
+    let Some(reference) = guard() else { return };
+    // Give exe-dyn-le the degenerate table: one bucket, one bloom word, no chain.
+    let mut data = std::fs::read(sample("exe-dyn-le")).unwrap();
+    let img = formatelf::parser::parse(&data).unwrap();
+    let gh = img.find_section(".gnu.hash").unwrap();
+    let shoff = usize::try_from(img.ehdr.shoff).unwrap();
+    let shentsize = img.ehdr.shentsize as usize;
+    let sh_size_off = shoff + gh * shentsize + 32;
+    let sh_offset = usize::try_from(img.shdrs[gh].offset).unwrap();
+    data[sh_size_off..sh_size_off + 8].copy_from_slice(&28u64.to_le_bytes());
+    data[sh_offset..sh_offset + 28].fill(0);
+    data[sh_offset..sh_offset + 4].copy_from_slice(&1u32.to_le_bytes()); // nbuckets
+    data[sh_offset + 4..sh_offset + 8].copy_from_slice(&1u32.to_le_bytes()); // symndx
+    data[sh_offset + 8..sh_offset + 12].copy_from_slice(&1u32.to_le_bytes()); // maskwords
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-gnu-hash");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("empty");
+    std::fs::write(&src, &data).unwrap();
+    let img = formatelf::parser::parse(&data).unwrap();
+    assert_eq!(img.section_data[gh].len(), 28);
+
+    let names: Vec<String> = dynsym_records(&img)
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let map = dir.join("map");
+    let mut text = String::new();
+    for n in &names {
+        std::fmt::Write::write_fmt(&mut text, format_args!("{n} {n}_x\n")).unwrap();
+    }
+    std::fs::write(&map, text).unwrap();
+
+    let ours = copy_from(&src, "empty-ours");
+    let theirs = copy_from(&src, "empty-ref");
+    patch(&ours, &["--rename-dynamic-symbols", map.to_str().unwrap()]);
+    assert!(
+        Command::new(&reference)
+            .args(["--rename-dynamic-symbols", map.to_str().unwrap()])
+            .arg(&theirs)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let a_buf = std::fs::read(&ours).unwrap();
+    let a = formatelf::parser::parse(&a_buf).unwrap();
+    let b_buf = std::fs::read(&theirs).unwrap();
+    let b = formatelf::parser::parse(&b_buf).unwrap();
+    let gh_a = a.find_section(".gnu.hash").unwrap();
+    assert_eq!(
+        &a.section_data[gh_a][..16],
+        &data[sh_offset..sh_offset + 16]
+    );
+    assert_eq!(a.section_data[gh_a].len(), 28);
+    let renamed: Vec<String> = names.iter().map(|n| format!("{n}_x")).collect();
+    assert_eq!(
+        dynsym_records(&a)
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>(),
+        renamed,
+        "names change, order does not"
+    );
+    let va = a.find_section(".gnu.version").unwrap();
+    let vb = b.find_section(".gnu.version").unwrap();
+    assert_eq!(a.section_data[va], b.section_data[vb]);
+    first_difference(&dynsym_records(&a), &dynsym_records(&b), ".dynsym");
 }
 
 #[test]

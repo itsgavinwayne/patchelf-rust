@@ -156,6 +156,60 @@ fn assert_runs_with_libdir(file: &Path, dir: &Path) {
     );
 }
 
+/// A replacement the old name ends with ("libver.so.1" -> "ver.so.1", the
+/// basename case upstream's replace-needed checks) is already in the string
+/// table: the references point into the old string and nothing is written, so
+/// the file does not grow. The reference's `DT_NEEDED` does the same (its
+/// `vn_file` appends a copy; both read as the new name).
+#[test]
+fn replace_needed_with_a_suffix_reuses_the_string() {
+    let Some(reference) = guard() else { return };
+    let src = sample("exe-ver-le");
+    let before = std::fs::read(&src).unwrap();
+    let img = formatelf::parser::parse(&before).unwrap();
+    let old = img.dynstr().unwrap().to_vec();
+    let old_off = img
+        .dynamic
+        .iter()
+        .find(|d| d.tag == formatelf::ir::dt::NEEDED)
+        .unwrap()
+        .val;
+    assert_eq!(formatelf::ir::cstr(&old, old_off), Some("libver.so.1"));
+    drop(img);
+
+    let bin = copy("exe-ver-le", "replace-suffix");
+    patch(&bin, &["--replace-needed", "libver.so.1", "ver.so.1"]);
+    let after = std::fs::read(&bin).unwrap();
+    assert_eq!(after.len(), before.len(), "file grew");
+    let img = formatelf::parser::parse(&after).unwrap();
+    assert_eq!(img.dynstr().unwrap(), old, ".dynstr changed");
+    let needed: Vec<u64> = img
+        .dynamic
+        .iter()
+        .filter(|d| d.tag == formatelf::ir::dt::NEEDED)
+        .map(|d| d.val)
+        .collect();
+    assert_eq!(needed[0], old_off + 3, "not pointed into the old string");
+    assert_eq!(
+        verneed_files(&bin),
+        vec!["ver.so.1".to_string(), "libc.so.6".to_string()]
+    );
+    assert_eq!(
+        out(&reference, "--print-needed", &bin).lines().next(),
+        Some("ver.so.1")
+    );
+
+    // The whole name is a suffix of itself: nothing changes at all.
+    let again = copy("exe-ver-le", "replace-same");
+    patch(&again, &["--replace-needed", "libver.so.1", "libver.so.1"]);
+    assert_eq!(std::fs::read(&again).unwrap(), before);
+
+    // A prefix is not a suffix: appended.
+    let bin = copy("exe-ver-le", "replace-prefix");
+    patch(&bin, &["--replace-needed", "libver.so.1", "libver.so"]);
+    assert!(std::fs::metadata(&bin).unwrap().len() > before.len() as u64);
+}
+
 /// `--replace-needed` repoints the `.gnu.version_r` records naming the old
 /// library too: the loader matches them against the objects it loaded, and
 /// glibc aborts on a record naming a library that is not there.

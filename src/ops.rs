@@ -358,48 +358,52 @@ fn remove_needed(image: &mut ElfImage<'_>, lib: &str) -> Result<()> {
 fn replace_needed(image: &mut ElfImage<'_>, old: &str, new: &str) -> Result<()> {
     require_dynamic(image)?;
     let dynstr_idx = dynstr_section(image)?;
-    let needed: Vec<usize> = image
+    let naming_old = |off: u64| ir::cstr(&image.section_data[dynstr_idx], off) == Some(old);
+    let needed: Vec<(usize, u64)> = image
         .dynamic
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.tag == dt::NEEDED)
-        .filter(|(_, d)| ir::cstr(&image.section_data[dynstr_idx], d.val) == Some(old))
-        .map(|(i, _)| i)
+        .filter(|(_, d)| d.tag == dt::NEEDED && naming_old(d.val))
+        .map(|(i, d)| (i, d.val))
         .collect();
     // The version-need records name the library each set of versions is
     // imported from separately from `DT_NEEDED`; the loader matches that name
     // against the objects it loaded, so a stale one breaks version lookup
     // (glibc aborts on it).
-    let verneed = verneed_section(image);
-    let records: Vec<usize> = verneed
+    let records: Vec<(usize, usize)> = verneed_section(image)
         .into_iter()
         .flat_map(|v| {
             let data = &image.section_data[v];
             verneed_records(data, image.enc.endian)
                 .into_iter()
-                .filter(|&off| {
-                    ir::cstr(
-                        &image.section_data[dynstr_idx],
-                        u64::from(verneed_file(data, image.enc.endian, off)),
-                    ) == Some(old)
-                })
+                .filter(|&off| naming_old(u64::from(verneed_file(data, image.enc.endian, off))))
+                .map(move |off| (v, off))
                 .collect::<Vec<_>>()
         })
         .collect();
     if needed.is_empty() && records.is_empty() {
         return Ok(());
     }
-    let off = dynstr_append(image.section_data[dynstr_idx].to_mut(), new);
-    for i in needed {
-        image.dynamic[i].val = off;
+    // A name the old one ends with is already in the table: point into it,
+    // a few bytes further (upstream's "libfoo.so" -> "foo.so" must not grow
+    // the file). Anything else is appended once, for every reference.
+    let into_old = old.ends_with(new);
+    let delta = if into_old {
+        (old.len() - new.len()) as u64
+    } else {
+        0
+    };
+    let appended = (!into_old).then(|| dynstr_append(image.section_data[dynstr_idx].to_mut(), new));
+    let new_off = |old_off: u64| appended.unwrap_or(old_off + delta);
+    for &(i, old_off) in &needed {
+        image.dynamic[i].val = new_off(old_off);
     }
-    if let Some(v) = verneed {
-        let new = u32::try_from(off)
-            .map_err(|_| Error::Parse(".dynstr exceeds 32-bit vn_file range".into()))?;
+    for (v, off) in records {
         let data = image.section_data[v].to_mut();
-        for off in records {
-            image.enc.endian.write_u32(data, off + VN_FILE, new);
-        }
+        let old_file = u64::from(image.enc.endian.read_u32(data, off + VN_FILE));
+        let new_file = u32::try_from(new_off(old_file))
+            .map_err(|_| Error::Parse(".dynstr exceeds 32-bit vn_file range".into()))?;
+        image.enc.endian.write_u32(data, off + VN_FILE, new_file);
     }
     Ok(())
 }

@@ -5,7 +5,10 @@ modify the dynamic linker, RPATH, and other ELF metadata of executables and
 shared libraries.
 
 It is CLI-compatible with patchelf and the Nix package installs a `patchelf`
-symlink, so it works as a drop-in replacement.
+symlink, so it works as a drop-in replacement. Invoked under that name
+(anything whose `argv[0]` is `patchelf`), it answers as the drop-in it is:
+`--version` prints `patchelf 0.19.3-compatible (formatelf 0.2.2)`, and the
+usage and the messages say `patchelf`. Under its own name it says formatelf.
 
 ## Install
 

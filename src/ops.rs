@@ -120,7 +120,7 @@ fn edit_resolved(
 fn parse_symbol_map(path: &Path) -> Result<BTreeMap<String, String>> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
-        source,
+        source: source.into(),
     })?;
     let mut map = BTreeMap::new();
     for line in text.lines() {

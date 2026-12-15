@@ -724,7 +724,7 @@ fn parse_dlopen_json(json: &str) -> Vec<Vec<String>> {
 fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
-        source,
+        source: source.into(),
     })
 }
 

@@ -26,14 +26,16 @@ fn main() -> ExitCode {
         };
     }
 
+    let argv0 = raw.first().cloned().unwrap_or_default();
+    let syntax = || cli::help(&argv0.to_string_lossy());
     if raw.len() <= 1 {
-        eprint!("{}", cli::HELP);
+        eprint!("{}", syntax());
         return ExitCode::FAILURE;
     }
 
     match cli::parse(raw) {
         Ok(Parsed::Help) => {
-            eprint!("{}", cli::HELP);
+            eprint!("{}", syntax());
             ExitCode::SUCCESS
         }
         Ok(Parsed::Version) => {
@@ -79,14 +81,19 @@ fn run(args: &cli::Args) -> error::Result<()> {
     }
 
     for file in &args.files {
-        let fd = std::fs::File::open(file).map_err(|source| Error::Io {
+        let fd = std::fs::File::open(file).map_err(|source| Error::GettingInfo {
             path: file.clone(),
-            source,
+            source: source.into(),
         })?;
         // Borrow the input from the page cache; unchanged sections never copy.
-        let data = unsafe { memmap2::Mmap::map(&fd) }.map_err(|source| Error::Io {
+        // A directory opens but will not map: say so in the C library's words.
+        let data = unsafe { memmap2::Mmap::map(&fd) }.map_err(|source| Error::Reading {
             path: file.clone(),
-            source,
+            source: if fd.metadata().is_ok_and(|m| m.is_dir()) {
+                std::io::Error::from(rustix::io::Errno::ISDIR).into()
+            } else {
+                source.into()
+            },
         })?;
         let mut image = formatelf::parser::parse(&data)?;
         let t = image.ehdr.e_type;
@@ -120,9 +127,9 @@ fn write_output(
     src: &std::fs::File,
     dest: &std::path::Path,
 ) -> error::Result<()> {
-    let io = |source| Error::Io {
+    let io = |source: std::io::Error| Error::Io {
         path: dest.to_path_buf(),
-        source,
+        source: source.into(),
     };
     let placement = formatelf::layout::plan(
         image,
@@ -147,7 +154,7 @@ fn write_output(
     }
     tmp.persist(dest).map_err(|e| Error::Io {
         path: dest.to_path_buf(),
-        source: e.error,
+        source: e.error.into(),
     })?;
     Ok(())
 }

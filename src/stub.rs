@@ -25,7 +25,7 @@ pub const CODE_OFFSET: u64 = 16;
 pub(crate) fn set(image: &mut ElfImage<'_>, file: &Path) -> Result<()> {
     let blob = std::fs::read(file).map_err(|source| Error::Io {
         path: file.to_path_buf(),
-        source,
+        source: source.into(),
     })?;
     set_bytes(image, blob)
 }

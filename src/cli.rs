@@ -1,7 +1,6 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::PathBuf;
-
-use lexopt::prelude::*;
 
 use crate::error::{Error, Result};
 
@@ -47,38 +46,6 @@ pub struct Args {
     pub debug: bool,
 }
 
-/// `@file` indirection: read the argument value verbatim from the named file.
-fn resolve(arg: &str) -> Result<String> {
-    if let Some(path) = arg.strip_prefix('@') {
-        let bytes = fs::read(path).map_err(|source| Error::Io {
-            path: PathBuf::from(path),
-            source,
-        })?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    } else {
-        Ok(arg.to_string())
-    }
-}
-
-fn val(p: &mut lexopt::Parser) -> Result<String> {
-    let v = p
-        .value()
-        .map_err(|e| Error::Cli(format!("missing argument: {e}")))?;
-    let s = v
-        .into_string()
-        .map_err(|_| Error::Cli("argument is not valid UTF-8".into()))?;
-    resolve(&s)
-}
-
-/// A path-valued option. Unlike `val` it keeps the raw OS string, since
-/// filesystem paths need not be valid UTF-8.
-fn path_val(p: &mut lexopt::Parser) -> Result<PathBuf> {
-    let v = p
-        .value()
-        .map_err(|e| Error::Cli(format!("missing argument: {e}")))?;
-    Ok(PathBuf::from(v))
-}
-
 #[derive(Debug)]
 pub enum Parsed {
     Run(Args),
@@ -86,82 +53,171 @@ pub enum Parsed {
     Version,
 }
 
+/// What a long option does once matched; see [`parse`].
+enum Kind {
+    /// No value; the operation it stands for.
+    Op(Operation),
+    /// No value; sets a flag.
+    Flag(fn(&mut Args)),
+    /// One string value (an `@file` reads the value from the file).
+    Str(fn(&mut Args, String)),
+    /// One path value, kept as the raw OS string.
+    Path(fn(&mut Args, PathBuf)),
+    PageSize,
+    ReplaceNeeded,
+    Help,
+    Version,
+}
+/// The long options, by name: the ones the reference spells. Anything else on
+/// the command line, `-main`, `--`, `--print-rpath=x` or a mistyped option,
+/// names a file, as it does there; `-h` alone is the one short option.
+fn option(name: &str) -> Option<Kind> {
+    Some(match name {
+        "set-interpreter" | "interpreter" => {
+            Kind::Str(|a, v| a.ops.push(Operation::SetInterpreter(v)))
+        }
+        "page-size" => Kind::PageSize,
+        "print-interpreter" => Kind::Op(Operation::PrintInterpreter),
+        "print-os-abi" => Kind::Op(Operation::PrintOsAbi),
+        "set-os-abi" => Kind::Str(|a, v| a.ops.push(Operation::SetOsAbi(v))),
+        "print-soname" => Kind::Op(Operation::PrintSoname),
+        "set-soname" => Kind::Str(|a, v| a.ops.push(Operation::SetSoname(v))),
+        "set-rpath" => Kind::Str(|a, v| a.ops.push(Operation::SetRpath(v))),
+        "add-rpath" => Kind::Str(|a, v| a.ops.push(Operation::AddRpath(v))),
+        "remove-rpath" => Kind::Op(Operation::RemoveRpath),
+        "shrink-rpath" => Kind::Op(Operation::ShrinkRpath),
+        "allowed-rpath-prefixes" => {
+            Kind::Str(|a, v| a.ops.push(Operation::AllowedRpathPrefixes(v)))
+        }
+        "print-rpath" => Kind::Op(Operation::PrintRpath),
+        "force-rpath" => Kind::Op(Operation::ForceRpath),
+        "add-needed" => Kind::Str(|a, v| a.ops.push(Operation::AddNeeded(v))),
+        "remove-needed" => Kind::Str(|a, v| a.ops.push(Operation::RemoveNeeded(v))),
+        "replace-needed" => Kind::ReplaceNeeded,
+        "print-needed" => Kind::Op(Operation::PrintNeeded),
+        "no-default-lib" => Kind::Op(Operation::NoDefaultLib),
+        // We never reorder program or section headers (new entries are
+        // appended in place), which is exactly what --no-sort requests, so
+        // it is accepted as a no-op.
+        "no-sort" => Kind::Flag(|_| {}),
+        "clear-symbol-version" => Kind::Str(|a, v| a.ops.push(Operation::ClearSymbolVersion(v))),
+        "add-debug-tag" => Kind::Op(Operation::AddDebugTag),
+        "set-entry-stub" => Kind::Path(|a, v| a.ops.push(Operation::SetEntryStub(v))),
+        "build-resolution-cache" => Kind::Op(Operation::BuildResolutionCache),
+        "print-execstack" => Kind::Op(Operation::PrintExecstack),
+        "clear-execstack" => Kind::Op(Operation::ClearExecstack),
+        "set-execstack" => Kind::Op(Operation::SetExecstack),
+        "rename-dynamic-symbols" => {
+            Kind::Path(|a, v| a.ops.push(Operation::RenameDynamicSymbols(v)))
+        }
+        "no-clobber-old-sections" => Kind::Flag(|a| a.no_clobber_old_sections = true),
+        "output" => Kind::Path(|a, v| a.output = Some(v)),
+        "debug" => Kind::Flag(|a| a.debug = true),
+        "help" => Kind::Help,
+        "version" => Kind::Version,
+        _ => return None,
+    })
+}
+
+/// `@file` indirection: the value is read verbatim from the named file.
+fn resolve(arg: &OsStr) -> Result<String> {
+    let s = arg.to_string_lossy();
+    let Some(path) = s.strip_prefix('@') else {
+        return arg
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Cli("argument is not valid UTF-8".into()));
+    };
+    let bytes = fs::read(path).map_err(|source| {
+        if is_dir(&source) {
+            Error::Reading {
+                path: PathBuf::from(path),
+                source: source.into(),
+            }
+        } else {
+            Error::GettingInfo {
+                path: PathBuf::from(path),
+                source: source.into(),
+            }
+        }
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Whether an I/O error is `EISDIR`, in the words of the C library.
+fn is_dir(e: &std::io::Error) -> bool {
+    rustix::io::Errno::from_io_error(e) == Some(rustix::io::Errno::ISDIR)
+}
+
+/// Parse the command line (`argv`, `argv[0]` included) the way the reference
+/// does: a `--name` spelled exactly as one of its options is that option and
+/// takes its value(s) from the words that follow, whatever they look like;
+/// `-h` asks for help; every other word names a file. `--help` and
+/// `--version` win wherever they appear.
+///
 /// # Errors
-/// Returns an error on an unknown flag or a missing or malformed argument.
+/// An option without its value(s), one whose value is not valid UTF-8, or a
+/// `--page-size` that is not a page size.
 pub fn parse<I>(raw: I) -> Result<Parsed>
 where
-    I: IntoIterator<Item = std::ffi::OsString>,
+    I: IntoIterator<Item = OsString>,
 {
+    let mut words = raw.into_iter();
+    let _argv0 = words.next();
+    let words: Vec<OsString> = words.collect();
     let mut args = Args::default();
-    let mut p = lexopt::Parser::from_iter(raw);
-
-    while let Some(arg) = p
-        .next()
-        .map_err(|e| Error::Cli(format!("bad arguments: {e}")))?
-    {
-        match arg {
-            Long("set-interpreter" | "interpreter") => {
-                args.ops.push(Operation::SetInterpreter(val(&mut p)?));
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        i += 1;
+        let kind = word.to_str().and_then(|w| {
+            if w == "-h" {
+                option("help")
+            } else {
+                w.strip_prefix("--").and_then(option)
             }
-            Long("page-size") => {
-                let s = val(&mut p)?;
+        });
+        let Some(kind) = kind else {
+            args.files.push(PathBuf::from(word));
+            continue;
+        };
+        let value = |i: &mut usize| -> Result<OsString> {
+            let v = words
+                .get(*i)
+                .cloned()
+                .ok_or_else(|| Error::Cli("missing argument".into()))?;
+            *i += 1;
+            Ok(v)
+        };
+        match kind {
+            Kind::Op(o) => args.ops.push(o),
+            Kind::Flag(set) => set(&mut args),
+            Kind::Help => return Ok(Parsed::Help),
+            Kind::Version => return Ok(Parsed::Version),
+            Kind::Str(set) => set(&mut args, resolve(&value(&mut i)?)?),
+            Kind::Path(set) => set(&mut args, PathBuf::from(value(&mut i)?)),
+            Kind::PageSize => {
+                let s = resolve(&value(&mut i)?)?;
                 let n: u64 = s.parse().map_err(|_| {
                     Error::Cli("invalid argument to --page-size: not a number".into())
                 })?;
                 if !crate::layout::page_size_valid(n) {
                     return Err(Error::Cli(format!(
-                        "invalid argument to --page-size {n}: the target machine's page size, \
-                         a power of two between 4096 and 2097152"
+                        "invalid argument to --page-size {n}: the target machine's page size, a \
+                         power of two between 4096 and 2097152"
                     )));
                 }
                 args.page_size = Some(n);
             }
-            Long("print-interpreter") => args.ops.push(Operation::PrintInterpreter),
-            Long("print-os-abi") => args.ops.push(Operation::PrintOsAbi),
-            Long("set-os-abi") => args.ops.push(Operation::SetOsAbi(val(&mut p)?)),
-            Long("print-soname") => args.ops.push(Operation::PrintSoname),
-            Long("set-soname") => args.ops.push(Operation::SetSoname(val(&mut p)?)),
-            Long("remove-rpath") => args.ops.push(Operation::RemoveRpath),
-            Long("shrink-rpath") => args.ops.push(Operation::ShrinkRpath),
-            Long("allowed-rpath-prefixes") => {
-                args.ops.push(Operation::AllowedRpathPrefixes(val(&mut p)?));
-            }
-            Long("set-rpath") => args.ops.push(Operation::SetRpath(val(&mut p)?)),
-            Long("add-rpath") => args.ops.push(Operation::AddRpath(val(&mut p)?)),
-            Long("print-rpath") => args.ops.push(Operation::PrintRpath),
-            Long("force-rpath") => args.ops.push(Operation::ForceRpath),
-            Long("add-needed") => args.ops.push(Operation::AddNeeded(val(&mut p)?)),
-            Long("remove-needed") => args.ops.push(Operation::RemoveNeeded(val(&mut p)?)),
-            Long("replace-needed") => {
-                let old = val(&mut p)?;
-                let new = val(&mut p)?;
+            Kind::ReplaceNeeded => {
+                let old = resolve(&value(&mut i)?)?;
+                let new = resolve(
+                    words
+                        .get(i)
+                        .ok_or_else(|| Error::Cli("missing argument(s)".into()))?,
+                )?;
+                i += 1;
                 args.ops.push(Operation::ReplaceNeeded { old, new });
             }
-            Long("print-needed") => args.ops.push(Operation::PrintNeeded),
-            Long("no-default-lib") => args.ops.push(Operation::NoDefaultLib),
-            Long("clear-symbol-version") => {
-                args.ops.push(Operation::ClearSymbolVersion(val(&mut p)?));
-            }
-            Long("add-debug-tag") => args.ops.push(Operation::AddDebugTag),
-            Long("set-entry-stub") => args.ops.push(Operation::SetEntryStub(path_val(&mut p)?)),
-            Long("build-resolution-cache") => args.ops.push(Operation::BuildResolutionCache),
-            Long("print-execstack") => args.ops.push(Operation::PrintExecstack),
-            Long("clear-execstack") => args.ops.push(Operation::ClearExecstack),
-            Long("set-execstack") => args.ops.push(Operation::SetExecstack),
-            Long("rename-dynamic-symbols") => args
-                .ops
-                .push(Operation::RenameDynamicSymbols(path_val(&mut p)?)),
-            // We never reorder program or section headers (new entries are
-            // appended in place), which is exactly what --no-sort requests, so
-            // it is accepted as a no-op.
-            Long("no-sort") => {}
-            Long("no-clobber-old-sections") => args.no_clobber_old_sections = true,
-            Long("output") => args.output = Some(path_val(&mut p)?),
-            Long("debug") => args.debug = true,
-            Long("help") | Short('h') => return Ok(Parsed::Help),
-            Long("version") => return Ok(Parsed::Version),
-            Value(v) => args.files.push(PathBuf::from(v)),
-            other => return Err(Error::Cli(format!("unexpected argument: {other:?}"))),
         }
     }
 
@@ -175,50 +231,96 @@ where
     Ok(Parsed::Run(args))
 }
 
-pub const HELP: &str = "\
-syntax: formatelf
-  [--set-interpreter FILENAME]
-  [--set-entry-stub FILE]
-  [--page-size SIZE]                (target machine's page size: a power of two, 4096..2097152)
-  [--print-interpreter]
-  [--print-os-abi]
-  [--set-os-abi ABI]
-  [--print-soname]
-  [--set-soname SONAME]
-  [--set-rpath RPATH]
-  [--add-rpath RPATH]
-  [--remove-rpath]
-  [--shrink-rpath]
-  [--allowed-rpath-prefixes PREFIXES]
-  [--print-rpath]
-  [--force-rpath]
-  [--add-needed LIBRARY]
-  [--remove-needed LIBRARY]
-  [--replace-needed LIBRARY NEW_LIBRARY]
-  [--print-needed]
-  [--no-default-lib]
-  [--no-sort]
-  [--clear-symbol-version SYMBOL]
-  [--add-debug-tag]
-  [--build-resolution-cache]
-  [--print-execstack]
-  [--clear-execstack]
-  [--set-execstack]
-  [--rename-dynamic-symbols NAME_MAP_FILE]
-  [--no-clobber-old-sections]
-  [--output FILE]
-  [--debug]
-  [--version]
-  FILENAME...
-";
+/// The usage text, for a program invoked as `argv0` (as on the command line).
+/// The reference's wording and layout (a tab after the bracket, a second one
+/// for the short entries), which users and completion scripts match, plus
+/// our own `--set-entry-stub`.
+#[must_use]
+pub fn help(argv0: &str) -> String {
+    let mut s = format!("syntax: {argv0}\n");
+    for (opt, text) in OPTIONS {
+        s.push_str("  [--");
+        s.push_str(opt);
+        s.push(']');
+        s.push_str(text);
+        s.push('\n');
+    }
+    s.push_str("  FILENAME...\n");
+    s
+}
+
+/// `(option with its argument placeholder, what follows the bracket)`, in
+/// the reference's order.
+const OPTIONS: &[(&str, &str)] = &[
+    ("set-interpreter FILENAME", ""),
+    (
+        "set-entry-stub FILE",
+        "\t\tMakes the position-independent code in FILE the program's entry point",
+    ),
+    ("page-size SIZE", ""),
+    ("print-interpreter", ""),
+    ("print-os-abi", "\t\tPrints 'EI_OSABI' field of ELF header"),
+    (
+        "set-os-abi ABI",
+        "\t\tSets 'EI_OSABI' field of ELF header to ABI.",
+    ),
+    (
+        "print-soname",
+        "\t\tPrints 'DT_SONAME' entry of .dynamic section. Raises an error if DT_SONAME doesn't \
+         exist",
+    ),
+    ("set-soname SONAME", "\t\tSets 'DT_SONAME' entry to SONAME."),
+    ("set-rpath RPATH", ""),
+    ("add-rpath RPATH", ""),
+    ("remove-rpath", ""),
+    ("shrink-rpath", ""),
+    (
+        "allowed-rpath-prefixes PREFIXES",
+        "\t\tWith '--shrink-rpath', reject rpath entries not starting with the allowed prefix",
+    ),
+    ("print-rpath", ""),
+    ("force-rpath", ""),
+    ("add-needed LIBRARY", ""),
+    ("remove-needed LIBRARY", ""),
+    ("replace-needed LIBRARY NEW_LIBRARY", ""),
+    ("print-needed", ""),
+    ("no-default-lib", ""),
+    (
+        "no-sort",
+        "\t\tDo not sort program+section headers; useful for debugging patchelf.",
+    ),
+    ("clear-symbol-version SYMBOL", ""),
+    ("add-debug-tag", ""),
+    ("build-resolution-cache", ""),
+    (
+        "print-execstack",
+        "\t\tPrints whether the object requests an executable stack",
+    ),
+    ("clear-execstack", ""),
+    ("set-execstack", ""),
+    (
+        "rename-dynamic-symbols NAME_MAP_FILE",
+        "\tRenames dynamic symbols. The map file should contain two symbols (old_name new_name) \
+         per line",
+    ),
+    (
+        "no-clobber-old-sections",
+        "\t\tDo not clobber old section values - only use when the binary expects to find section \
+         info at the old location.",
+    ),
+    ("output FILE", ""),
+    ("debug", ""),
+    ("version", ""),
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
 
-    fn os(args: &[&str]) -> Vec<std::ffi::OsString> {
-        std::iter::once(std::ffi::OsString::from("formatelf"))
-            .chain(args.iter().map(std::ffi::OsString::from))
+    fn os(args: &[&str]) -> Vec<OsString> {
+        std::iter::once(OsString::from("formatelf"))
+            .chain(args.iter().map(OsString::from))
             .collect()
     }
 
@@ -252,6 +354,16 @@ mod tests {
                 new: "new.so".into()
             }]
         );
+        assert_eq!(
+            parse(os(&["main", "--replace-needed", "old.so"]))
+                .unwrap_err()
+                .to_string(),
+            "missing argument(s)"
+        );
+        assert_eq!(
+            parse(os(&["main", "--set-rpath"])).unwrap_err().to_string(),
+            "missing argument"
+        );
     }
 
     #[test]
@@ -262,6 +374,77 @@ mod tests {
         std::fs::write(&f, "/from/file").unwrap();
         let a = run(&["--set-rpath", &format!("@{}", f.display()), "main"]);
         assert_eq!(a.ops, vec![Operation::SetRpath("/from/file".into())]);
+        // A missing file is reported like an unreadable input, in the
+        // reference's words.
+        let missing = dir.join("no-such-rpath-file");
+        let err = parse(os(&[
+            "--set-rpath",
+            &format!("@{}", missing.display()),
+            "main",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(&format!("getting info about '{}': ", missing.display())),
+            "{err}"
+        );
+        assert!(err.ends_with("No such file or directory"), "{err}");
+    }
+
+    /// Every word that is not one of our options names a file, as with the
+    /// reference: a single-dash word, `--`, an option with `=`, a mistyped
+    /// option. An option's value is whatever follows, option-looking or not.
+    #[test]
+    fn anything_unrecognized_is_a_file() {
+        let a = run(&[
+            "--print-rpath",
+            "-main",
+            "--",
+            "--print-rpath=x",
+            "--interp",
+            "-",
+            "",
+        ]);
+        assert_eq!(a.ops, vec![Operation::PrintRpath]);
+        assert_eq!(
+            a.files,
+            ["-main", "--", "--print-rpath=x", "--interp", "-", ""].map(PathBuf::from)
+        );
+        // Options and files may interleave; the reference reads options
+        // wherever they are.
+        let a = run(&["main", "--set-rpath", "--print-rpath", "other"]);
+        assert_eq!(a.ops, vec![Operation::SetRpath("--print-rpath".into()),]);
+        assert_eq!(a.files, vec![PathBuf::from("main"), PathBuf::from("other")]);
+        // -h is the one short option; --help and --version stop the parse.
+        assert!(matches!(parse(os(&["main", "-h"])).unwrap(), Parsed::Help));
+        assert!(matches!(
+            parse(os(&["--version", "main"])).unwrap(),
+            Parsed::Version
+        ));
+        assert!(matches!(
+            parse(os(&["--help", "main"])).unwrap(),
+            Parsed::Help
+        ));
+        // A non-UTF-8 word is a file too.
+        let mut raw = os(&["--print-rpath"]);
+        raw.push(OsString::from_vec(vec![0xff, b'm']));
+        let Parsed::Run(a) = parse(raw).unwrap() else {
+            panic!("expected Run")
+        };
+        assert_eq!(a.files.len(), 1);
+        assert_eq!(a.files[0].as_os_str().as_encoded_bytes(), [0xff, b'm']);
+    }
+
+    /// Path-valued options keep bytes that are not UTF-8.
+    #[test]
+    fn path_values_stay_os_strings() {
+        let mut raw = os(&["--output", "--rename-dynamic-symbols"]);
+        raw.push(OsString::from_vec(vec![0xfe]));
+        let Parsed::Run(a) = parse(raw).unwrap() else {
+            panic!("expected Run")
+        };
+        assert_eq!(a.output, Some(PathBuf::from("--rename-dynamic-symbols")));
+        assert_eq!(a.files, vec![PathBuf::from(OsString::from_vec(vec![0xfe]))]);
     }
 
     /// `--page-size` declares the target machine's page size: a power of two
@@ -309,5 +492,56 @@ mod tests {
             );
         }
         assert!(parse(os(&["--force-rpath", "--set-rpath", "/x", "main"])).is_ok());
+    }
+
+    /// The usage lists every option the parser knows, and nothing else.
+    #[test]
+    fn help_lists_every_option() {
+        let text = help("patchelf");
+        assert!(text.starts_with("syntax: patchelf\n  [--set-interpreter FILENAME]\n"));
+        assert!(text.ends_with("  [--version]\n  FILENAME...\n"));
+        for name in [
+            "set-interpreter",
+            "interpreter",
+            "page-size",
+            "print-interpreter",
+            "print-os-abi",
+            "set-os-abi",
+            "print-soname",
+            "set-soname",
+            "set-rpath",
+            "add-rpath",
+            "remove-rpath",
+            "shrink-rpath",
+            "allowed-rpath-prefixes",
+            "print-rpath",
+            "force-rpath",
+            "add-needed",
+            "remove-needed",
+            "replace-needed",
+            "print-needed",
+            "no-default-lib",
+            "no-sort",
+            "clear-symbol-version",
+            "add-debug-tag",
+            "set-entry-stub",
+            "build-resolution-cache",
+            "print-execstack",
+            "clear-execstack",
+            "set-execstack",
+            "rename-dynamic-symbols",
+            "no-clobber-old-sections",
+            "output",
+            "debug",
+            "version",
+            "help",
+        ] {
+            assert!(option(name).is_some(), "{name} unknown");
+            if name != "interpreter" && name != "help" {
+                assert!(text.contains(&format!("  [--{name}")), "{name} not listed");
+            }
+        }
+        assert!(option("interp").is_none());
+        assert!(text.contains("[--no-sort]\t\tDo not sort program+section headers"));
     }
 }

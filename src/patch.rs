@@ -20,9 +20,9 @@ pub fn patch_data(
     mods: &Modifiers,
     page_size: Option<u64>,
 ) -> Result<()> {
-    let io = |source| Error::Io {
+    let io = |source: std::io::Error| Error::Io {
         path: path.to_path_buf(),
-        source,
+        source: source.into(),
     };
     let mut image = parser::parse(data)?;
     let mut report = Report::default();
@@ -48,7 +48,7 @@ pub fn patch_data(
     }
     tmp.persist(path).map_err(|e| Error::Io {
         path: path.to_path_buf(),
-        source: e.error,
+        source: e.error.into(),
     })?;
     Ok(())
 }

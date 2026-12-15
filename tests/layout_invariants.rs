@@ -450,6 +450,46 @@ fn huge_load_alignment_is_ignored() {
     }
 }
 
+/// An appended region is recognized as ours by the section header table right
+/// behind it. With the table moved away (a linker's last data segment has its
+/// sections and tables there instead), the next patch appends a fresh region
+/// rather than reclaiming, which is the safe reading of such a file (upstream's
+/// contiguous-note-sections carries one).
+#[test]
+fn a_region_is_ours_only_with_its_table_behind_it() {
+    if !zig_available() {
+        return;
+    }
+    let file = copy("exe-dyn-le", "region-gap");
+    patch(&file, &["--set-rpath", &long_rpath(300)]);
+    let loads_after_first = loads(&read(&file)).len();
+
+    let mut data = std::fs::read(&file).unwrap();
+    let img = parser::parse(&data).unwrap();
+    let shoff = usize::try_from(img.ehdr.shoff).unwrap();
+    let len = img.shdrs.len() * img.ehdr.shentsize as usize;
+    drop(img);
+    let table = data[shoff..shoff + len].to_vec();
+    data[shoff..shoff + len].fill(0);
+    data.resize(shoff + 0x1000 + len, 0);
+    data[shoff + 0x1000..shoff + 0x1000 + len].copy_from_slice(&table);
+    data[0x28..0x30].copy_from_slice(&((shoff + 0x1000) as u64).to_le_bytes());
+    std::fs::write(&file, &data).unwrap();
+    assert_eq!(loads(&read(&file)).len(), loads_after_first);
+
+    // Still ours to patch: a fresh region, and the rpath reads back.
+    patch(&file, &["--set-rpath", &long_rpath(400)]);
+    assert_eq!(
+        loads(&read(&file)).len(),
+        loads_after_first + 1,
+        "the region with its table moved away was reclaimed"
+    );
+    assert_eq!(out(&file, "--print-rpath").trim(), long_rpath(400));
+    drop(read(&file));
+    assert_section_headers_end_at_eof(&file);
+    assert_runs(&file);
+}
+
 /// Growing only the program header table (`--set-execstack` adding
 /// `PT_GNU_STACK` where a post-processor deleted it) fits behind the dead
 /// entries: the file is rewritten in place, with no empty segment appended.

@@ -526,10 +526,28 @@ fn prior_region(image: &ElfImage<'_>, reclaim: bool) -> Option<PriorRegion> {
         group.push(i);
     }
     let start = group.iter().map(|&i| image.phdrs[i].offset).min()?;
+    // Both layouts put the section header table right behind the region. A
+    // linker's last data segment has the non-alloc sections and their tables
+    // between it and the section header table, or none at all: not one of
+    // ours (upstream's contiguous-note-sections is such a file).
+    let end = group
+        .iter()
+        .map(|&i| image.phdrs[i].offset.saturating_add(image.phdrs[i].filesz))
+        .max()?;
+    let gap = image.ehdr.shoff.saturating_sub(end);
+    if gap >= sec_align(image) {
+        return None;
+    }
     Some(PriorRegion {
         loads: group,
         start,
     })
+}
+
+/// Entry size of the section header table's neighbours: the granularity the
+/// table is placed at (see [`relayout_appended`]).
+fn sec_align(image: &ElfImage<'_>) -> u64 {
+    codec::dyn_size(image.enc.class) as u64
 }
 
 fn remove_loads(image: &mut ElfImage<'_>, prior: Option<&PriorRegion>) {

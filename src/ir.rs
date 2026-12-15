@@ -244,6 +244,10 @@ pub struct ElfImage<'a> {
     /// Interpreter path recovered from `PT_INTERP` when there is no `.interp`
     /// section. Read-only fallback for stripped binaries.
     pub interp_fallback: Option<Vec<u8>>,
+    /// File ranges of the input that an op emptied (a section it removed):
+    /// nothing in the output describes them, so the layout engine writes them
+    /// as zeros rather than copying what they held.
+    pub dead: Vec<(u64, u64)>,
 }
 
 /// Convert a u64 ELF offset or size to a `usize` index. A value beyond `usize`,

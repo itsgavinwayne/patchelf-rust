@@ -132,9 +132,10 @@ fn subtract(ranges: &[Span], live: &[Span]) -> Vec<Span> {
 
 /// Output ranges that held something in the input and hold nothing now: the
 /// old copies of the `relocate`d sections and the program header table where
-/// it was, plus `cut` (the header layout's trimmed prefix), all `shift` later;
-/// minus everything live in `image` (header tables, sections, segments with
-/// data) and the overlay, which starts at output offset `tail_at`. Without
+/// it was, plus `cut` (the header layout's trimmed prefix) and what the ops
+/// emptied (`image.dead`, a removed section), all `shift` later; minus
+/// everything live in `image` (header tables, sections, segments with data)
+/// and the overlay, which starts at output offset `tail_at`. Without
 /// `clobber` (`--no-clobber-old-sections`) the old bytes stay, as the
 /// reference's flag keeps them.
 fn dead_ranges(
@@ -168,6 +169,22 @@ fn dead_ranges(
         .shifted(shift),
     );
     dead.extend(cut.map(|c| c.shifted(shift)));
+    dead.extend(
+        image
+            .dead
+            .iter()
+            .map(|&(s, e)| Span::new(s, e).shifted(shift)),
+    );
+    subtract(&dead, &live_ranges(image, tail_at))
+        .into_iter()
+        .map(|s| (s.start, s.end))
+        .collect()
+}
+
+/// Output ranges the output still describes: the header tables, every
+/// section, every segment that carries data of its own (a `PT_LOAD` only
+/// frames what lies inside it) and the overlay from `tail_at` on.
+fn live_ranges(image: &ElfImage<'_>, tail_at: Option<u64>) -> Vec<Span> {
     let mut live = vec![
         Span::new(0, ehsize(image)),
         Span::new(image.ehdr.phoff, image.ehdr.phoff + pht_len(image)),
@@ -177,8 +194,6 @@ fn dead_ranges(
         ),
     ];
     live.extend(image.shdrs.iter().filter_map(file_span));
-    // A non-load segment describes bytes of its own (a note, the interpreter,
-    // the dynamic array); a PT_LOAD only frames whatever lies inside it.
     live.extend(
         image
             .phdrs
@@ -189,10 +204,7 @@ fn dead_ranges(
     if let Some(t) = tail_at {
         live.push(Span::new(t, u64::MAX));
     }
-    subtract(&dead, &live)
-        .into_iter()
-        .map(|s| (s.start, s.end))
-        .collect()
+    live
 }
 
 fn file_span(s: &Shdr) -> Option<Span> {
@@ -405,9 +417,10 @@ pub fn plan(
     let grown = grown_sections(image);
     // The file as it was, for what the relayout is about to change.
     let orig = parser::parse(original)?;
-    // A pushed program header (e.g. a new PT_GNU_STACK) does not grow any
-    // section but still needs room for the table.
+    // A pushed or removed program header (a new PT_GNU_STACK, a dropped
+    // ld-cache PT_NOTE) does not grow any section but still changes the table.
     let orig_phnum = orig.phdrs.len();
+    let phdrs_changed = image.phdrs.len() != orig_phnum;
     let phdrs_grew = image.phdrs.len() > orig_phnum;
     let orig_len = original.len() as u64;
     if grown.is_empty() && (!phdrs_grew || pht_fits_in_place(image)) {
@@ -418,7 +431,7 @@ pub fn plan(
         // DT_MIPS_RLD_MAP_REL offset can change without any section moving.
         fixup_mips_rld_map_rel(image);
         sync_dynamic(image)?;
-        if phdrs_grew {
+        if phdrs_changed {
             let vaddr = load_at(image, image.ehdr.phoff)
                 .map(|i| image.phdrs[i].vaddr + (image.ehdr.phoff - image.phdrs[i].offset));
             sync_phdr_segment(image, vaddr, 0);
@@ -429,8 +442,25 @@ pub fn plan(
             page_size_for(image, page_size),
             &touched(image, &orig, Vec::new()),
         )?;
+        let dead = if no_clobber {
+            Vec::new()
+        } else {
+            // What an op emptied is written as zeros.
+            subtract(
+                &image
+                    .dead
+                    .iter()
+                    .map(|&d| Span::new(d.0, d.1))
+                    .collect::<Vec<_>>(),
+                &live_ranges(image, None),
+            )
+            .into_iter()
+            .map(|s| (s.start, s.end))
+            .collect()
+        };
         return Ok(serialize::Placement {
             total: orig_len,
+            dead,
             ..serialize::Placement::default()
         });
     }

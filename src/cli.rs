@@ -79,6 +79,7 @@ fn path_val(p: &mut lexopt::Parser) -> Result<PathBuf> {
     Ok(PathBuf::from(v))
 }
 
+#[derive(Debug)]
 pub enum Parsed {
     Run(Args),
     Help,
@@ -164,6 +165,13 @@ where
         }
     }
 
+    if args.ops.contains(&Operation::ForceRpath)
+        && args.ops.contains(&Operation::BuildResolutionCache)
+    {
+        return Err(Error::Cli(
+            "--build-resolution-cache cannot be combined with --force-rpath".into(),
+        ));
+    }
     Ok(Parsed::Run(args))
 }
 
@@ -282,5 +290,24 @@ mod tests {
             parse(os(&["--version"])).unwrap(),
             Parsed::Version
         ));
+    }
+
+    /// The cache records run-path resolutions, which `--force-rpath` changes
+    /// the meaning of (`DT_RPATH` is searched after `DT_RUNPATH`); the
+    /// reference refuses the pair outright, in either order.
+    #[test]
+    fn build_resolution_cache_refuses_force_rpath() {
+        for args in [
+            &["--force-rpath", "--build-resolution-cache", "main"][..],
+            &["--build-resolution-cache", "--force-rpath", "main"],
+        ] {
+            let err = parse(os(args)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot be combined with --force-rpath"),
+                "{err}"
+            );
+        }
+        assert!(parse(os(&["--force-rpath", "--set-rpath", "/x", "main"])).is_ok());
     }
 }

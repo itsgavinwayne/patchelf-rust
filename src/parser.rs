@@ -70,6 +70,7 @@ pub fn parse(data: &[u8]) -> Result<ElfImage<'_>> {
         dynamic,
         dynstr_fallback,
         interp_fallback,
+        dead: Vec::new(),
     })
 }
 

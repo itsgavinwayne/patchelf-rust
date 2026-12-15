@@ -56,16 +56,25 @@ pub fn apply(
             }
         }
         Operation::PrintExecstack => report.push(format!("execstack: {}", execstack(image))),
-        Operation::RemoveRpath => crate::rpath::remove(image),
-        Operation::SetRpath(path) => crate::rpath::set(image, path, mods.force_rpath)?,
-        Operation::AddRpath(path) => crate::rpath::add(image, path, mods.force_rpath)?,
-        Operation::ShrinkRpath => crate::rpath::shrink(image, mods)?,
+        Operation::RemoveRpath => edit_resolved(image, |i| {
+            crate::rpath::remove(i);
+            Ok(())
+        })?,
+        Operation::SetRpath(path) => {
+            edit_resolved(image, |i| crate::rpath::set(i, path, mods.force_rpath))?;
+        }
+        Operation::AddRpath(path) => {
+            edit_resolved(image, |i| crate::rpath::add(i, path, mods.force_rpath))?;
+        }
+        Operation::ShrinkRpath => edit_resolved(image, |i| crate::rpath::shrink(i, mods))?,
         Operation::ForceRpath | Operation::AllowedRpathPrefixes(_) => {}
         Operation::SetInterpreter(p) => set_interpreter(image, p)?,
         Operation::SetSoname(name) => set_soname(image, name)?,
-        Operation::AddNeeded(lib) => add_needed(image, lib)?,
-        Operation::RemoveNeeded(lib) => remove_needed(image, lib)?,
-        Operation::ReplaceNeeded { old, new } => replace_needed(image, old, new)?,
+        Operation::AddNeeded(lib) => edit_resolved(image, |i| add_needed(i, lib))?,
+        Operation::RemoveNeeded(lib) => edit_resolved(image, |i| remove_needed(i, lib))?,
+        Operation::ReplaceNeeded { old, new } => {
+            edit_resolved(image, |i| replace_needed(i, old, new))?;
+        }
         Operation::SetOsAbi(name) => set_os_abi(image, name)?,
         Operation::NoDefaultLib => no_default_lib(image)?,
         Operation::AddDebugTag => add_debug_tag(image)?,
@@ -75,8 +84,31 @@ pub fn apply(
         Operation::RenameDynamicSymbols(path) => {
             crate::symbols::rename_dynamic_symbols(image, &parse_symbol_map(path)?)?;
         }
-        Operation::BuildResolutionCache => crate::ldcache::build(image)?,
+        Operation::BuildResolutionCache => {
+            let outcome = crate::ldcache::build(image, mods)?;
+            if let Some(w) = crate::ldcache::warning(outcome) {
+                eprintln!("warning: --build-resolution-cache: {w}");
+            }
+        }
         Operation::SetEntryStub(file) => crate::stub::set(image, file)?,
+    }
+    Ok(())
+}
+
+/// Run an edit of the run path or the `DT_NEEDED` set, then drop the
+/// ld-cache note once it changed either: the note records what the run path
+/// resolves to, and a cache for another run path would mislead the loader. An
+/// edit that changes nothing (setting the rpath it already has, removing a
+/// library it does not need) keeps the note, as the reference does.
+fn edit_resolved(
+    image: &mut ElfImage<'_>,
+    edit: impl FnOnce(&mut ElfImage<'_>) -> Result<()>,
+) -> Result<()> {
+    let inputs = |i: &ElfImage<'_>| crate::rpath::read(i).ok().zip(needed(i).ok());
+    let before = inputs(image);
+    edit(image)?;
+    if inputs(image) != before {
+        crate::ldcache::remove(image);
     }
     Ok(())
 }
@@ -612,7 +644,11 @@ fn soname(image: &ElfImage<'_>) -> Result<Option<String>> {
     Ok(dyn_string(image, dt::SONAME).filter(|s| !s.is_empty()))
 }
 
-pub(crate) fn needed(image: &ElfImage<'_>) -> Result<Vec<String>> {
+/// The `DT_NEEDED` libraries, in order.
+///
+/// # Errors
+/// The string table of a listed library cannot be read.
+pub fn needed(image: &ElfImage<'_>) -> Result<Vec<String>> {
     require_dynamic(image)?;
     let Some(strtab) = image.dynstr() else {
         // Libraries are named by strings; a table that cannot be read while
@@ -832,6 +868,7 @@ mod tests {
             dynamic: dynamic.to_vec(),
             dynstr_fallback: None,
             interp_fallback: None,
+            dead: Vec::new(),
         }
     }
 

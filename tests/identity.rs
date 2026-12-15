@@ -17,7 +17,7 @@ fn tmp(name: impl AsRef<Path>) -> PathBuf {
 fn named(name: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = tmp(format!("identity-{n}"));
+    let dir = tmp(format!("identity-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::copy(fixtures::ours(), &p).unwrap();

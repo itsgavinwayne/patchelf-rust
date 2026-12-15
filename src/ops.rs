@@ -318,12 +318,38 @@ pub(crate) fn dynstr_section(image: &ElfImage<'_>) -> Result<usize> {
         .ok_or_else(|| Error::Missing("cannot find section .dynstr".into()))
 }
 
+/// Replace the interpreter path. A longer one grows `.interp` and the layout
+/// engine moves it; a shorter or equal one is rewritten in place, as the
+/// reference does: the section (and the `PT_INTERP` that frames it) end at
+/// the new NUL, what follows of the old path is dead.
 fn set_interpreter(image: &mut ElfImage<'_>, new: &str) -> Result<()> {
     let idx = image
         .find_section(".interp")
         .ok_or_else(|| Error::Missing("cannot find section .interp".into()))?;
     let mut bytes = new.as_bytes().to_vec();
     bytes.push(0);
+    let old = image.shdrs[idx].size;
+    let len = bytes.len() as u64;
+    if len <= old {
+        let s = &image.shdrs[idx];
+        let off = s.offset;
+        if len < old {
+            image.dead.push((off + len, off + old));
+        }
+        image.shdrs[idx].size = len;
+        // The segment frames the section, whatever it framed before (a
+        // linker script can put a note under PT_INTERP), as after a relayout.
+        let addr = image.shdrs[idx].addr;
+        for p in &mut image.phdrs {
+            if p.p_type == ir::pt::INTERP {
+                p.offset = off;
+                p.vaddr = addr;
+                p.paddr = addr;
+                p.filesz = len;
+                p.memsz = len;
+            }
+        }
+    }
     image.section_data[idx] = std::borrow::Cow::Owned(bytes);
     Ok(())
 }

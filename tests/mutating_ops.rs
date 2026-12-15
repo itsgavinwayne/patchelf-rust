@@ -3,7 +3,9 @@
 
 mod fixtures;
 
-use fixtures::{assert_dynstr_synced, assert_runs, copy, copy_from, guard, out, patch, sample};
+use fixtures::{
+    assert_dynstr_synced, assert_runs, copy, copy_from, guard, ours, out, patch, sample,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -28,6 +30,105 @@ fn set_interpreter_grows_and_runs() {
 
     assert_eq!(out(&reference, "--print-interpreter", &bin).trim(), want);
     assert_runs(&bin);
+}
+
+/// A shorter interpreter path is rewritten in place, as the reference
+/// rewrites it: `.interp` keeps its offset and ends at the new NUL, the
+/// `PT_INTERP` with it, and nothing else in the file moves (no relayout for
+/// a PIE or an `ET_EXEC`). What followed of the old path is zeroed, and the
+/// reference reads the result back.
+#[test]
+fn set_interpreter_shorter_rewrites_in_place() {
+    use formatelf::ir::pt;
+    const PATH: &[u8] = b"/x/ld.so\0";
+    let Some(reference) = guard() else { return };
+    for (fixture, tag) in [("exe-dyn-le", "pie"), ("exe-nopie-le", "exec")] {
+        let bin = copy(fixture, &format!("interp-short-{tag}"));
+        let before = std::fs::read(&bin).unwrap();
+        let img = formatelf::parser::parse(&before).unwrap();
+        let i = img.find_section(".interp").unwrap();
+        let (off, size) = (img.shdrs[i].offset, img.shdrs[i].size);
+        let off_at = usize::try_from(off).unwrap();
+        let size_at = usize::try_from(size).unwrap();
+        let interp = formatelf::ir::cstr(&img.section_data[i], 0)
+            .unwrap()
+            .to_owned();
+        let shape = |img: &formatelf::ir::ElfImage<'_>| {
+            (
+                img.phdrs.len(),
+                img.phdrs.iter().filter(|p| p.p_type == pt::LOAD).count(),
+                img.phdrs
+                    .iter()
+                    .find(|p| p.p_type == pt::LOAD)
+                    .map(|p| p.vaddr),
+                img.ehdr.phoff,
+            )
+        };
+        let before_shape = shape(&img);
+        assert!(
+            size_at > PATH.len(),
+            "the fixture's interpreter is longer than /x/ld.so"
+        );
+        // The bytes the edit may touch: the path, the two header tables
+        // (the section's size, the segment's) and nothing else.
+        let pht = usize::try_from(img.ehdr.phoff).unwrap()
+            ..usize::try_from(img.ehdr.phoff + (img.phdrs.len() * 56) as u64).unwrap();
+        let sht = usize::try_from(img.ehdr.shoff).unwrap()
+            ..usize::try_from(img.ehdr.shoff + (img.shdrs.len() * 64) as u64).unwrap();
+        drop(img);
+
+        patch(&bin, &["--set-interpreter", "/x/ld.so"]);
+        let after = std::fs::read(&bin).unwrap();
+        assert_eq!(after.len(), before.len(), "{tag}: the file grew or shrank");
+        let img = formatelf::parser::parse(&after).unwrap();
+        let i = img.find_section(".interp").unwrap();
+        assert_eq!(
+            (img.shdrs[i].offset, img.shdrs[i].size),
+            (off, PATH.len() as u64),
+            "{tag}"
+        );
+        assert_eq!(&after[off_at..off_at + PATH.len()], PATH);
+        // The rest of the old path is dead, and written as zeros.
+        let tail = &after[off_at + PATH.len()..off_at + size_at];
+        assert!(
+            tail.iter().all(|&b| b == 0),
+            "{tag}: {:?} left after the path",
+            String::from_utf8_lossy(tail)
+        );
+        let seg = img.phdrs.iter().find(|p| p.p_type == pt::INTERP).unwrap();
+        assert_eq!(
+            (seg.offset, seg.filesz, seg.memsz),
+            (off, PATH.len() as u64, PATH.len() as u64),
+            "{tag}"
+        );
+        assert_eq!(shape(&img), before_shape, "{tag}: something moved");
+        // Everything but the path and its tail is byte for byte the input.
+        for (k, (x, y)) in before.iter().zip(&after).enumerate() {
+            if x != y {
+                assert!(
+                    (off_at..off_at + size_at).contains(&k) || pht.contains(&k) || sht.contains(&k),
+                    "{tag}: byte {k:#x} changed"
+                );
+            }
+        }
+        assert_eq!(
+            out(&reference, "--print-interpreter", &bin).trim(),
+            "/x/ld.so"
+        );
+        assert_eq!(out(ours(), "--print-interpreter", &bin).trim(), "/x/ld.so");
+
+        // One that resolves, so the result runs: a symlink shorter than the
+        // original path (a temp dir that is long defeats this; then skip).
+        let dir = std::env::temp_dir().join("ld.so");
+        let _ = std::fs::remove_file(&dir);
+        std::os::unix::fs::symlink(&interp, &dir).unwrap();
+        let link = dir.to_str().unwrap();
+        if link.len() < size_at {
+            let bin = copy(fixture, &format!("interp-short-run-{tag}"));
+            patch(&bin, &["--set-interpreter", link]);
+            assert_runs(&bin);
+        }
+    }
 }
 
 #[test]

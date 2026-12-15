@@ -29,7 +29,7 @@ use rustix::fs::{Access, access};
 
 use crate::error::{Error, Result};
 use crate::ir::{self, ElfImage, Endian, Phdr, shf, sht};
-use crate::ops::{Modifiers, needed, require_dynamic};
+use crate::ops::{Modifiers, needed_bytes, require_dynamic};
 
 /// Name of the note section.
 pub const SECTION: &str = ".note.nixos.ldcache";
@@ -64,8 +64,8 @@ pub(crate) fn build(image: &mut ElfImage<'_>, mods: &Modifiers) -> Result<Outcom
         ));
     }
     require_dynamic(image)?;
-    let needed = needed(image)?;
-    let runpath = crate::rpath::read(image)?;
+    let needed = needed_bytes(image)?;
+    let runpath = crate::rpath::read_bytes(image)?;
     let cache = resolve(&needed, &runpath);
     let note = note_bytes(&cache, image.enc.endian)?;
     if let Some(idx) = image.find_section(SECTION) {
@@ -100,70 +100,86 @@ pub(crate) fn warning(outcome: Outcome) -> Option<&'static str> {
 }
 
 /// What each library resolves to: its entries, in run-path order, joined by
-/// `:` (the reference's format). `needed` as [`ops::needed`] lists it and
-/// `runpath` as the rpath reads; pure, so the rules are unit-tested below.
+/// `:` (the reference's format). Libraries and the run path are byte strings,
+/// as the file spells them, and so are the entries. `needed` as
+/// [`ops::needed_bytes`] lists it and `runpath` as the rpath reads; pure, so
+/// the rules are unit-tested below.
 #[must_use]
-pub fn resolve(needed: &[String], runpath: &str) -> BTreeMap<String, String> {
-    let libs: Vec<&str> = needed
+pub fn resolve(needed: &[Vec<u8>], runpath: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let libs: Vec<&[u8]> = needed
         .iter()
-        .map(String::as_str)
-        .filter(|l| !l.contains('/'))
+        .filter(|l| !l.contains(&b'/'))
+        .map(Vec::as_slice)
         .collect();
-    let mut cache: BTreeMap<String, String> = BTreeMap::new();
-    for dir in runpath.split(':') {
+    let mut cache: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for dir in split(runpath, b':') {
         if !searchable(dir) {
             for lib in &libs {
-                push(&mut cache, lib, &format!("?{dir}"));
+                push(&mut cache, lib, &[b"?", dir].concat());
             }
             continue;
         }
         // Listing it is how the reference looks a library up; a directory
         // that may be entered but not read yields nothing.
-        if access(dir, Access::READ_OK).is_err() {
+        if access(os(dir), Access::READ_OK).is_err() {
             continue;
         }
         for lib in &libs {
-            let path = format!("{dir}/{lib}");
-            if access(Path::new(&path), Access::READ_OK).is_ok() {
-                push(&mut cache, lib, &format!("={path}"));
+            let mut path = dir.to_vec();
+            path.push(b'/');
+            path.extend_from_slice(lib);
+            if access(os(&path), Access::READ_OK).is_ok() {
+                push(&mut cache, lib, &[b"=", path.as_slice()].concat());
             }
         }
     }
     cache
 }
 
+/// A byte string as a path, whatever its encoding.
+fn os(bytes: &[u8]) -> &std::ffi::OsStr {
+    std::os::unix::ffi::OsStrExt::from_bytes(bytes)
+}
+
+/// Split a byte string at `sep`, keeping empty pieces (as `str::split` does).
+fn split(bytes: &[u8], sep: u8) -> impl Iterator<Item = &[u8]> {
+    bytes.split(move |&b| b == sep)
+}
+
 /// Append `entry` to `lib`'s list.
-fn push(cache: &mut BTreeMap<String, String>, lib: &str, entry: &str) {
-    let e = cache.entry(lib.to_owned()).or_default();
+fn push(cache: &mut BTreeMap<Vec<u8>, Vec<u8>>, lib: &[u8], entry: &[u8]) {
+    let e = cache.entry(lib.to_vec()).or_default();
     if !e.is_empty() {
-        e.push(':');
+        e.push(b':');
     }
-    e.push_str(entry);
+    e.extend_from_slice(entry);
 }
 
 /// Whether `dir` can be searched as it is: an absolute directory without a
 /// dynamic-string token that the patching user may enter and that holds no
 /// `glibc-hwcaps` directory. Anything else can only be searched at run time.
-fn searchable(dir: &str) -> bool {
-    dir.starts_with('/')
-        && !dir.contains('$')
-        && std::fs::metadata(dir).is_ok_and(|m| m.is_dir())
-        && access(dir, Access::EXEC_OK).is_ok()
-        && !Path::new(dir).join("glibc-hwcaps").exists()
+fn searchable(dir: &[u8]) -> bool {
+    dir.starts_with(b"/")
+        && !dir.contains(&b'$')
+        && std::fs::metadata(os(dir)).is_ok_and(|m| m.is_dir())
+        && access(os(dir), Access::EXEC_OK).is_ok()
+        && !Path::new(os(dir)).join("glibc-hwcaps").exists()
 }
 
 /// The note's bytes: an `Elf_Nhdr` (owner, descriptor size, type), the owner
 /// padded to 4 bytes, then the descriptor, `lib\0entries\0` per library and a
-/// final `\0`, padded to 4.
+/// final `\0`, padded to 4. The library names are the file's bytes, in byte
+/// order (which is how the loader sorts nothing; the reference's `std::map`
+/// over `std::string` orders them the same way).
 ///
 /// # Errors
 /// A descriptor beyond 4 GiB, which no string table can hold.
-pub fn note_bytes(cache: &BTreeMap<String, String>, e: Endian) -> Result<Vec<u8>> {
+pub fn note_bytes(cache: &BTreeMap<Vec<u8>, Vec<u8>>, e: Endian) -> Result<Vec<u8>> {
     let mut desc = Vec::new();
     for (lib, entries) in cache {
-        desc.extend_from_slice(lib.as_bytes());
+        desc.extend_from_slice(lib);
         desc.push(0);
-        desc.extend_from_slice(entries.as_bytes());
+        desc.extend_from_slice(entries);
         desc.push(0);
     }
     desc.push(0);
@@ -390,13 +406,23 @@ mod tests {
     use crate::ir::{ElfImage, Endian, Phdr, pt, shf, sht};
     use std::borrow::Cow;
     use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
-    fn need(names: &[&str]) -> Vec<String> {
-        names.iter().map(ToString::to_string).collect()
+    type Cache = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    /// Byte strings from the test's text.
+    fn b(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
     }
 
-    fn entries<'a>(cache: &'a BTreeMap<String, String>, lib: &str) -> &'a str {
-        cache.get(lib).map_or("", String::as_str)
+    fn need(names: &[&str]) -> Vec<Vec<u8>> {
+        names.iter().map(|n| b(n)).collect()
+    }
+
+    fn entries<'a>(cache: &'a Cache, lib: &str) -> &'a [u8] {
+        cache.get(lib.as_bytes()).map_or(&[], Vec::as_slice)
     }
 
     /// A scratch tree of run-path components: `libs` holds `libfoo.so`,
@@ -434,75 +460,143 @@ mod tests {
     fn entries_follow_the_observed_rules() {
         let (_tmp, libs, empty, hw, notadir, missing) = tree();
         let needed = need(&["libc.so.6", "libfoo.so", "sub/libfoo.so", "/abs/lib.so"]);
+        let bytes = |s: String| s.into_bytes();
 
-        let c = resolve(&needed, "$ORIGIN");
-        assert_eq!(entries(&c, "libc.so.6"), "?$ORIGIN");
-        assert_eq!(entries(&c, "libfoo.so"), "?$ORIGIN");
+        let c = resolve(&needed, b"$ORIGIN");
+        assert_eq!(entries(&c, "libc.so.6"), b"?$ORIGIN");
+        assert_eq!(entries(&c, "libfoo.so"), b"?$ORIGIN");
         assert!(
-            !c.contains_key("sub/libfoo.so"),
+            !c.contains_key(b"sub/libfoo.so".as_slice()),
             "a slash name is never looked up"
         );
 
-        let c = resolve(&needed, &format!(":{libs}"));
-        assert_eq!(entries(&c, "libc.so.6"), "?");
-        assert_eq!(entries(&c, "libfoo.so"), format!("?:={libs}/libfoo.so"));
-
-        let c = resolve(&needed, &format!("relative/dir:{libs}"));
+        let c = resolve(&needed, &bytes(format!(":{libs}")));
+        assert_eq!(entries(&c, "libc.so.6"), b"?");
         assert_eq!(
             entries(&c, "libfoo.so"),
-            format!("?relative/dir:={libs}/libfoo.so")
+            bytes(format!("?:={libs}/libfoo.so"))
         );
 
-        let c = resolve(&needed, &format!("{missing}:{libs}:/also/missing"));
+        let c = resolve(&needed, &bytes(format!("relative/dir:{libs}")));
         assert_eq!(
             entries(&c, "libfoo.so"),
-            format!("?{missing}:={libs}/libfoo.so:?/also/missing")
+            bytes(format!("?relative/dir:={libs}/libfoo.so"))
+        );
+
+        let c = resolve(&needed, &bytes(format!("{missing}:{libs}:/also/missing")));
+        assert_eq!(
+            entries(&c, "libfoo.so"),
+            bytes(format!("?{missing}:={libs}/libfoo.so:?/also/missing"))
         );
         assert_eq!(
             entries(&c, "libc.so.6"),
-            format!("?{missing}:?/also/missing")
+            bytes(format!("?{missing}:?/also/missing"))
         );
 
-        let c = resolve(&needed, &format!("{libs}:"));
-        assert_eq!(entries(&c, "libfoo.so"), format!("={libs}/libfoo.so:?"));
-
-        let c = resolve(&needed, &format!("{notadir}:{libs}"));
+        let c = resolve(&needed, &bytes(format!("{libs}:")));
         assert_eq!(
             entries(&c, "libfoo.so"),
-            format!("?{notadir}:={libs}/libfoo.so")
+            bytes(format!("={libs}/libfoo.so:?"))
         );
 
-        let c = resolve(&needed, &format!("{hw}:{libs}"));
-        assert_eq!(entries(&c, "libfoo.so"), format!("?{hw}:={libs}/libfoo.so"));
-
-        let c = resolve(&needed, &format!("{empty}:{libs}"));
-        assert_eq!(entries(&c, "libfoo.so"), format!("={libs}/libfoo.so"));
-        assert_eq!(entries(&c, "libc.so.6"), "");
-
-        let c = resolve(&needed, &format!("{libs}:{libs}"));
+        let c = resolve(&needed, &bytes(format!("{notadir}:{libs}")));
         assert_eq!(
             entries(&c, "libfoo.so"),
-            format!("={libs}/libfoo.so:={libs}/libfoo.so")
+            bytes(format!("?{notadir}:={libs}/libfoo.so"))
         );
 
-        let c = resolve(&needed, "::");
-        assert_eq!(entries(&c, "libfoo.so"), "?:?:?");
+        let c = resolve(&needed, &bytes(format!("{hw}:{libs}")));
+        assert_eq!(
+            entries(&c, "libfoo.so"),
+            bytes(format!("?{hw}:={libs}/libfoo.so"))
+        );
+
+        let c = resolve(&needed, &bytes(format!("{empty}:{libs}")));
+        assert_eq!(
+            entries(&c, "libfoo.so"),
+            bytes(format!("={libs}/libfoo.so"))
+        );
+        assert_eq!(entries(&c, "libc.so.6"), b"");
+
+        let c = resolve(&needed, &bytes(format!("{libs}:{libs}")));
+        assert_eq!(
+            entries(&c, "libfoo.so"),
+            bytes(format!("={libs}/libfoo.so:={libs}/libfoo.so"))
+        );
+
+        let c = resolve(&needed, b"::");
+        assert_eq!(entries(&c, "libfoo.so"), b"?:?:?");
 
         // The same name twice is looked up twice.
-        let c = resolve(&need(&["libfoo.so", "libfoo.so"]), &libs);
+        let c = resolve(&need(&["libfoo.so", "libfoo.so"]), &b(&libs));
         assert_eq!(
             entries(&c, "libfoo.so"),
-            format!("={libs}/libfoo.so:={libs}/libfoo.so")
+            bytes(format!("={libs}/libfoo.so:={libs}/libfoo.so"))
         );
 
+        // Names and directories that are not UTF-8 go through as their bytes.
+        let mut odd = b("lib");
+        odd.extend_from_slice(b"\xff.so");
+        let mut odd_dir = b(&missing);
+        odd_dir.extend_from_slice(b"\xfe");
+        let c = resolve(&[odd.clone()], &odd_dir);
+        let (key, val) = c.iter().next().unwrap();
+        assert_eq!(key, &odd);
+        assert_eq!(val, &[b"?", odd_dir.as_slice()].concat());
+        // A library of such a name resolves under a good directory too.
+        std::fs::write(Path::new(&libs).join(OsStr::from_bytes(&odd)), b"elf").unwrap();
+        let c = resolve(&[odd.clone()], &b(&libs));
+        let mut want = b("=");
+        want.extend_from_slice(format!("{libs}/").as_bytes());
+        want.extend_from_slice(&odd);
+        assert_eq!(c[odd.as_slice()], want);
+
         // (`build` never asks with an empty run path: that is "nothing to resolve".)
-        assert!(resolve(&[], &libs).is_empty());
+        assert!(resolve(&[], &b(&libs)).is_empty());
     }
 
     /// The note is `Elf_Nhdr` + `NixOS\0\0\0` + descriptor + padding; the
-    /// descriptor is `lib\0entries\0` per library in name order and a final
+    /// descriptor is `lib\0entries\0` per library in byte order and a final
     /// `\0`. The bytes are the reference's (`objcopy --only-section` on its
     /// output).
+    #[test]
+    fn note_bytes_match_the_reference() {
+        let mut cache = Cache::new();
+        cache.insert(b("libfoo.so"), b("=/tmp/x/libfoo.so"));
+        let n = note_bytes(&cache, Endian::Little).unwrap();
+        let mut want = vec![
+            0x06, 0, 0, 0, // namesz
+            0x1d, 0, 0, 0, // descsz: "libfoo.so\0=/tmp/x/libfoo.so\0\0" is 29
+            0xb6, 0x6c, 0xa8, 0x63, // type
+        ];
+        want.extend_from_slice(b"NixOS\0\0\0");
+        want.extend_from_slice(b"libfoo.so\0=/tmp/x/libfoo.so\0\0");
+        want.extend_from_slice(&[0; 3]);
+        assert_eq!(n, want);
+        // Big-endian only changes the header words.
+        let be = note_bytes(&cache, Endian::Big).unwrap();
+        assert_eq!(&be[4..8], &[0, 0, 0, 0x1d]);
+        assert_eq!(&be[16..], &n[16..]);
+        // Padding: a descriptor of 17 bytes (the reference's `?:?:?` note
+        // for one library) is followed by 3 zero bytes.
+        let mut cache = Cache::new();
+        cache.insert(b("libc.so.6"), b("?:?:?"));
+        let n = note_bytes(&cache, Endian::Little).unwrap();
+        assert_eq!(n.len() % 4, 0);
+        assert_eq!(&n[12..16], b"NixO");
+        assert_eq!(&n[4..8], &[17, 0, 0, 0]);
+        assert_eq!(&n[n.len() - 3..], &[0, 0, 0]);
+        // A name in bytes that are not UTF-8 goes in as those bytes.
+        let mut cache = Cache::new();
+        let mut odd = b("lib");
+        odd.extend_from_slice(b"\xff.so");
+        cache.insert(odd.clone(), b("?/x"));
+        let n = note_bytes(&cache, Endian::Little).unwrap();
+        let mut name = odd.clone();
+        name.push(0);
+        assert!(n.windows(name.len()).any(|w| w == name), "{n:?}");
+    }
+
     /// An image with the note at section 1 and a string of sections after it,
     /// to see what [`super::remove`] renumbers: `.dynsym` (links `.dynstr`)
     /// whose symbols name sections 1, 5 and 8 and `SHN_ABS`; `.rela.dyn`
@@ -688,34 +782,5 @@ mod tests {
         super::remove(&mut img);
         assert_eq!(img.shdrs.len(), 8);
         assert_eq!(img.dead.len(), 1);
-    }
-
-    #[test]
-    fn note_bytes_match_the_reference() {
-        let mut cache = BTreeMap::new();
-        cache.insert("libfoo.so".to_owned(), "=/tmp/x/libfoo.so".to_owned());
-        let n = note_bytes(&cache, Endian::Little).unwrap();
-        let mut want = vec![
-            0x06, 0, 0, 0, // namesz
-            0x1d, 0, 0, 0, // descsz: "libfoo.so\0=/tmp/x/libfoo.so\0\0" is 29
-            0xb6, 0x6c, 0xa8, 0x63, // type
-        ];
-        want.extend_from_slice(b"NixOS\0\0\0");
-        want.extend_from_slice(b"libfoo.so\0=/tmp/x/libfoo.so\0\0");
-        want.extend_from_slice(&[0; 3]);
-        assert_eq!(n, want);
-        // Big-endian only changes the header words.
-        let be = note_bytes(&cache, Endian::Big).unwrap();
-        assert_eq!(&be[4..8], &[0, 0, 0, 0x1d]);
-        assert_eq!(&be[16..], &n[16..]);
-        // Padding: a descriptor of 17 bytes (the reference's `?:?:?` note
-        // for one library) is followed by 3 zero bytes.
-        let mut cache = BTreeMap::new();
-        cache.insert("libc.so.6".to_owned(), "?:?:?".to_owned());
-        let n = note_bytes(&cache, Endian::Little).unwrap();
-        assert_eq!(n.len() % 4, 0);
-        assert_eq!(&n[12..16], b"NixO");
-        assert_eq!(&n[4..8], &[17, 0, 0, 0]);
-        assert_eq!(&n[n.len() - 3..], &[0, 0, 0]);
     }
 }

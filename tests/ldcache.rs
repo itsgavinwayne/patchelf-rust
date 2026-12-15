@@ -45,8 +45,8 @@ fn shape(p: &Path) -> (usize, usize, usize) {
 
 /// The note the rules would write for `img` now.
 fn expected_note(img: &ElfImage<'_>) -> Vec<u8> {
-    let needed = formatelf::ops::needed(img).unwrap();
-    let rpath = formatelf::rpath::read(img).unwrap();
+    let needed = formatelf::ops::needed_bytes(img).unwrap();
+    let rpath = formatelf::rpath::read_bytes(img).unwrap();
     formatelf::ldcache::note_bytes(
         &formatelf::ldcache::resolve(&needed, &rpath),
         img.enc.endian,

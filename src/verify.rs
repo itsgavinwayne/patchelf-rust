@@ -362,15 +362,13 @@ fn dynamic_consistency(image: &ElfImage<'_>) -> Result<()> {
 
     // String-valued tags hold byte offsets into the table; a bad .dynstr-append
     // would push one past DT_STRSZ.
-    if let Some(strsz) = dval(dt::STRSZ) {
-        const STR_TAGS: [i64; 4] = [dt::NEEDED, dt::SONAME, dt::RPATH, dt::RUNPATH];
-        if image
+    if let Some(strsz) = dval(dt::STRSZ)
+        && image
             .dynamic
             .iter()
-            .any(|d| STR_TAGS.contains(&d.tag) && d.val >= strsz)
-        {
-            return Err(fail("dynamic string offset past DT_STRSZ"));
-        }
+            .any(|d| dt::STRING_TAGS.contains(&d.tag) && d.val >= strsz)
+    {
+        return Err(fail("dynamic string offset past DT_STRSZ"));
     }
 
     // PT_DYNAMIC and the SHT_DYNAMIC section must describe the same bytes.

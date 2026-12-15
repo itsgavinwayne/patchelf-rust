@@ -61,7 +61,9 @@ pub fn apply(
             Ok(())
         })?,
         Operation::SetRpath(path) => {
-            edit_resolved(image, |i| crate::rpath::set(i, path, mods.force_rpath))?;
+            edit_resolved(image, |i| {
+                crate::rpath::set(i, path.as_bytes(), mods.force_rpath)
+            })?;
         }
         Operation::AddRpath(path) => {
             edit_resolved(image, |i| crate::rpath::add(i, path, mods.force_rpath))?;
@@ -104,7 +106,7 @@ fn edit_resolved(
     image: &mut ElfImage<'_>,
     edit: impl FnOnce(&mut ElfImage<'_>) -> Result<()>,
 ) -> Result<()> {
-    let inputs = |i: &ElfImage<'_>| crate::rpath::read(i).ok().zip(needed(i).ok());
+    let inputs = |i: &ElfImage<'_>| crate::rpath::read_bytes(i).ok().zip(needed_bytes(i).ok());
     let before = inputs(image);
     edit(image)?;
     if inputs(image) != before {
@@ -138,9 +140,9 @@ fn parse_symbol_map(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-pub(crate) fn dynstr_append(buf: &mut Vec<u8>, s: &str) -> u64 {
+pub(crate) fn dynstr_append(buf: &mut Vec<u8>, s: &[u8]) -> u64 {
     let off = buf.len() as u64;
-    buf.extend_from_slice(s.as_bytes());
+    buf.extend_from_slice(s);
     buf.push(0);
     off
 }
@@ -149,9 +151,8 @@ pub(crate) fn dynstr_append(buf: &mut Vec<u8>, s: &str) -> u64 {
 /// (if any), the way the reference does it, and return where `s` lives.
 ///
 /// The string at `old` is shared when anything else names bytes of it: a
-/// `DT_NEEDED`/`DT_SONAME`/rpath entry other than the `replaced` ones (they
-/// are being repointed), a dynamic symbol, a version-need file or version
-/// name. A shared string is left alone and `s` is appended (the reference's
+/// string-valued dynamic entry other than the `replaced` ones (they are
+/// being repointed), a dynamic symbol, a version-need file or version name. A shared string is left alone and `s` is appended (the reference's
 /// shared-rpath rule: overwriting it would rename a symbol). Otherwise `s` is
 /// written into the slot when it fits, padded with `X` up to the old length so
 /// nothing stale stays readable; when it does not fit, the old string is
@@ -162,17 +163,17 @@ pub(crate) fn dynstr_set(
     dynstr_idx: usize,
     old: Option<u64>,
     replaced: &[usize],
-    s: &str,
+    s: &[u8],
 ) -> u64 {
     let Some(off) = old else {
         return dynstr_append(image.section_data[dynstr_idx].to_mut(), s);
     };
     let off = ir::usize_at(off);
     let buf = image.section_data[dynstr_idx].to_mut();
-    let Some(old_len) = ir::cstr(buf, off as u64).map(str::len) else {
+    let Some(old_len) = ir::cstr_bytes(buf, off as u64).map(<[u8]>::len) else {
         return dynstr_append(buf, s);
     };
-    if buf[off..off + old_len] == *s.as_bytes() {
+    if buf[off..off + old_len] == *s {
         return off as u64;
     }
     let shared = shared_string(image, dynstr_idx, off, old_len, replaced);
@@ -181,7 +182,7 @@ pub(crate) fn dynstr_set(
         return dynstr_append(buf, s);
     }
     if s.len() <= old_len {
-        buf[off..off + s.len()].copy_from_slice(s.as_bytes());
+        buf[off..off + s.len()].copy_from_slice(s);
         buf[off + s.len()] = 0;
         let pad = (off + s.len() + 1).min(off + old_len);
         buf[pad..off + old_len].fill(b'X');
@@ -204,17 +205,14 @@ fn shared_string(
     let (start, end) = (off as u64, (off + len) as u64);
     // A reference at `r` overlaps when its string and ours share a byte.
     let overlaps = |r: u64| {
-        let l = ir::cstr(buf, r).map_or(0, str::len) as u64;
+        let l = ir::cstr_bytes(buf, r).map_or(0, <[u8]>::len) as u64;
         r < end && start < r + l
     };
     image
         .dynamic
         .iter()
         .enumerate()
-        .filter(|(i, d)| {
-            !replaced.contains(i)
-                && matches!(d.tag, dt::NEEDED | dt::SONAME | dt::RPATH | dt::RUNPATH)
-        })
+        .filter(|(i, d)| !replaced.contains(i) && dt::STRING_TAGS.contains(&d.tag))
         .any(|(_, d)| overlaps(d.val))
         || symbol_names(image).into_iter().any(overlaps)
         || version_names(image).into_iter().any(overlaps)
@@ -371,7 +369,7 @@ fn set_soname(image: &mut ElfImage<'_>, name: &str) -> Result<()> {
         dynstr_idx,
         old,
         &existing.into_iter().collect::<Vec<_>>(),
-        name,
+        name.as_bytes(),
     );
     match existing {
         Some(i) => image.dynamic[i].val = off,
@@ -390,7 +388,7 @@ fn add_needed(image: &mut ElfImage<'_>, lib: &str) -> Result<()> {
     require_terminated(image)?;
     require_dynamic(image)?;
     let dynstr_idx = dynstr_section(image)?;
-    let off = dynstr_append(image.section_data[dynstr_idx].to_mut(), lib);
+    let off = dynstr_append(image.section_data[dynstr_idx].to_mut(), lib.as_bytes());
     image.dynamic.insert(
         0,
         ir::DynEntry {
@@ -403,12 +401,16 @@ fn add_needed(image: &mut ElfImage<'_>, lib: &str) -> Result<()> {
 
 fn remove_needed(image: &mut ElfImage<'_>, lib: &str) -> Result<()> {
     require_dynamic(image)?;
-    let dynstr_idx = dynstr_section(image)?;
+    let strtab = image.dynstr_checked()?;
     let targets: Vec<u64> = image
         .dynamic
         .iter()
         .filter(|d| d.tag == dt::NEEDED)
-        .filter(|d| ir::cstr(&image.section_data[dynstr_idx], d.val) == Some(lib))
+        .filter(|d| {
+            image
+                .dynstr_bytes(strtab, d.val)
+                .is_ok_and(|name| name == lib.as_bytes())
+        })
         .map(|d| d.val)
         .collect();
     image
@@ -420,7 +422,13 @@ fn remove_needed(image: &mut ElfImage<'_>, lib: &str) -> Result<()> {
 fn replace_needed(image: &mut ElfImage<'_>, old: &str, new: &str) -> Result<()> {
     require_dynamic(image)?;
     let dynstr_idx = dynstr_section(image)?;
-    let naming_old = |off: u64| ir::cstr(&image.section_data[dynstr_idx], off) == Some(old);
+    // Names compare as bytes, the way the loader compares them.
+    let strtab = image.dynstr_checked()?;
+    let naming_old = |off: u64| {
+        image
+            .dynstr_bytes(strtab, off)
+            .is_ok_and(|n| n == old.as_bytes())
+    };
     let needed: Vec<(usize, u64)> = image
         .dynamic
         .iter()
@@ -434,9 +442,9 @@ fn replace_needed(image: &mut ElfImage<'_>, old: &str, new: &str) -> Result<()> 
     // (glibc aborts on it).
     // The version-need records are looked up by name too, so their file
     // names must be readable whether or not they match.
-    let strtab = image.dynstr_checked()?;
-    let naming_verneed =
-        |off: u32| -> Result<bool> { Ok(image.dynstr_str(strtab, u64::from(off))? == old) };
+    let naming_verneed = |off: u32| -> Result<bool> {
+        Ok(image.dynstr_bytes(strtab, u64::from(off))? == old.as_bytes())
+    };
     let mut records: Vec<(usize, usize)> = Vec::new();
     if let Some(v) = verneed_section(image) {
         for off in verneed_records(&image.section_data[v], image.enc.endian) {
@@ -458,7 +466,8 @@ fn replace_needed(image: &mut ElfImage<'_>, old: &str, new: &str) -> Result<()> 
     } else {
         0
     };
-    let appended = (!into_old).then(|| dynstr_append(image.section_data[dynstr_idx].to_mut(), new));
+    let appended =
+        (!into_old).then(|| dynstr_append(image.section_data[dynstr_idx].to_mut(), new.as_bytes()));
     let new_off = |old_off: u64| appended.unwrap_or(old_off + delta);
     for &(i, old_off) in &needed {
         image.dynamic[i].val = new_off(old_off);
@@ -718,7 +727,8 @@ fn interpreter(image: &ElfImage<'_>) -> Result<String> {
             .as_deref()
             .ok_or_else(|| Error::Missing("cannot find section .interp".into()))?,
     };
-    Ok(ir::cstr(bytes, 0).unwrap_or_default().to_owned())
+    // A path is a byte string too; shown as given when it is UTF-8.
+    Ok(String::from_utf8_lossy(ir::cstr_bytes(bytes, 0).unwrap_or_default()).into_owned())
 }
 
 /// Value of the first `tag` dynamic entry resolved against `.dynstr`.
@@ -733,7 +743,7 @@ fn dyn_string(image: &ElfImage<'_>, tag: i64) -> Result<Option<String>> {
     let Some(entry) = image.dynamic.iter().find(|d| d.tag == tag) else {
         return Ok(None);
     };
-    Ok(Some(image.dynstr_str(tab, entry.val)?.to_owned()))
+    Ok(Some(image.dynstr_lossy(tab, entry.val)?.into_owned()))
 }
 
 /// The `DT_SONAME` of a shared object; `None` for other files and for shared
@@ -750,12 +760,27 @@ fn soname(image: &ElfImage<'_>) -> Result<Option<String>> {
 }
 
 /// The `DT_NEEDED` libraries, in order, each name looked up in the string
-/// table as the reference looks names up.
+/// table as the reference looks names up, for display: the name's bytes as
+/// given when they are UTF-8, each other byte as U+FFFD.
 ///
 /// # Errors
 /// The file has no dynamic entries, or a listed library's name is past the
 /// end of a string table that cannot be read or does not end with a NUL.
 pub fn needed(image: &ElfImage<'_>) -> Result<Vec<String>> {
+    Ok(needed_bytes(image)?
+        .into_iter()
+        .map(|name| String::from_utf8_lossy(&name).into_owned())
+        .collect())
+}
+
+/// The `DT_NEEDED` libraries as the file spells them: byte strings, since
+/// the ELF format puts no encoding on them and the loader matches them byte
+/// for byte. What the names are used for (a lookup, a note, a comparison)
+/// takes these; what is shown takes [`needed`].
+///
+/// # Errors
+/// As [`needed`].
+pub fn needed_bytes(image: &ElfImage<'_>) -> Result<Vec<Vec<u8>>> {
     require_dynamic(image)?;
     let offsets: Vec<u64> = image
         .dynamic
@@ -770,7 +795,7 @@ pub fn needed(image: &ElfImage<'_>) -> Result<Vec<String>> {
     let tab = image.dynstr_checked()?;
     offsets
         .iter()
-        .map(|&off| image.dynstr_str(tab, off).map(str::to_owned))
+        .map(|&off| image.dynstr_bytes(tab, off).map(<[u8]>::to_vec))
         .collect()
 }
 
@@ -1003,26 +1028,26 @@ mod tests {
         let table = |img: &ElfImage<'_>| img.section_data[0].to_vec();
 
         let mut img = image_with(&strings, &[], &[rpath(1)], false);
-        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], "xy"), 1);
+        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], b"xy"), 1);
         assert_eq!(table(&img), b"\0xy\0XXX\0other\0");
 
         let mut img = image_with(&strings, &[], &[rpath(1)], false);
-        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], "abcdefgh"), 14);
+        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], b"abcdefgh"), 14);
         assert_eq!(table(&img), b"\0XXXXXX\0other\0abcdefgh\0");
 
         // Same length: no padding; same string: nothing at all.
         let mut img = image_with(&strings, &[], &[rpath(1)], false);
-        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], "abcdef"), 1);
+        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], b"abcdef"), 1);
         assert_eq!(table(&img), b"\0abcdef\0other\0");
         let mut img = image_with(&strings, &[], &[rpath(1)], false);
-        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], "uvwxyz"), 1);
+        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], b"uvwxyz"), 1);
         assert_eq!(table(&img), b"\0uvwxyz\0other\0");
 
         // Shared with a symbol, by name or from inside (a suffix pointer).
         for st_name in [1, 3] {
             let mut img = image_with(&strings, &[st_name], &[rpath(1)], false);
             assert_eq!(
-                dynstr_set(&mut img, 0, Some(1), &[0], "xy"),
+                dynstr_set(&mut img, 0, Some(1), &[0], b"xy"),
                 14,
                 "st_name {st_name}"
             );
@@ -1030,19 +1055,19 @@ mod tests {
         }
         // Shared with another dynamic entry, unless that one is replaced too.
         let mut img = image_with(&strings, &[], &[rpath(1), needed(1)], false);
-        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], "xy"), 14);
+        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], b"xy"), 14);
         let mut img = image_with(&strings, &[], &[rpath(1), needed(1)], false);
-        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0, 1], "xy"), 1);
+        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0, 1], b"xy"), 1);
         assert_eq!(table(&img), b"\0xy\0XXX\0other\0");
         // Shared with a version-need record's file name.
         let mut img = image_with(&strings, &[], &[rpath(1)], true);
-        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], "xy"), 14);
+        assert_eq!(dynstr_set(&mut img, 0, Some(1), &[0], b"xy"), 14);
         // Nothing to replace: appended.
         let mut img = image_with(&strings, &[], &[], false);
-        assert_eq!(dynstr_set(&mut img, 0, None, &[], "xy"), 14);
+        assert_eq!(dynstr_set(&mut img, 0, None, &[], b"xy"), 14);
         // An offset past the table: appended rather than panicked.
         let mut img = image_with(&strings, &[], &[rpath(500)], false);
-        assert_eq!(dynstr_set(&mut img, 0, Some(500), &[0], "xy"), 14);
+        assert_eq!(dynstr_set(&mut img, 0, Some(500), &[0], b"xy"), 14);
         let _ = (dt::NEEDED, off(&img));
     }
 

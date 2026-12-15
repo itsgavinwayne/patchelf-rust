@@ -218,6 +218,16 @@ pub mod dt {
     pub const RUNPATH: i64 = 29;
     pub const FLAGS_1: i64 = 0x6fff_fffb;
     pub const GNU_HASH: i64 = 0x6fff_fef5;
+    pub const CONFIG: i64 = 0x6fff_fefa;
+    pub const DEPAUSENT: i64 = 0x6fff_fefb;
+    pub const AUDIT: i64 = 0x6fff_fefc;
+    pub const AUXILIARY: i64 = 0x7fff_fffd;
+    pub const FILTER: i64 = 0x7fff_ffff;
+
+    /// The tags whose value is an offset into the dynamic string table.
+    pub const STRING_TAGS: &[i64] = &[
+        NEEDED, SONAME, RPATH, RUNPATH, CONFIG, DEPAUSENT, AUDIT, AUXILIARY, FILTER,
+    ];
     pub const VERNEED: i64 = 0x6fff_fffe;
     pub const VERSYM: i64 = 0x6fff_fff0;
     // A run-time-loader-debug pointer stored as a signed offset from the tag's
@@ -264,12 +274,21 @@ pub(crate) fn try_usize(x: u64) -> Result<usize> {
     usize::try_from(x).map_err(|_| Error::Unsupported(format!("{x:#x} exceeds the address space")))
 }
 
-/// Read a NUL-terminated string starting at `off` in a string table.
+/// The bytes of the NUL-terminated string starting at `off` in a string
+/// table. Dynamic strings are byte strings: the ELF format puts no encoding
+/// on them, and a loader matches them byte for byte.
 #[must_use]
-pub fn cstr(tab: &[u8], off: u64) -> Option<&str> {
+pub fn cstr_bytes(tab: &[u8], off: u64) -> Option<&[u8]> {
     let tab = tab.get(usize_at(off)..)?;
     let end = tab.iter().position(|&b| b == 0).unwrap_or(tab.len());
-    std::str::from_utf8(&tab[..end]).ok()
+    Some(&tab[..end])
+}
+
+/// [`cstr_bytes`] as UTF-8, or `None` when the bytes are not UTF-8. For
+/// section names, which toolchains write as ASCII.
+#[must_use]
+pub fn cstr(tab: &[u8], off: u64) -> Option<&str> {
+    std::str::from_utf8(cstr_bytes(tab, off)?).ok()
 }
 
 impl ElfImage<'_> {
@@ -307,17 +326,27 @@ impl ElfImage<'_> {
         Ok(tab)
     }
 
-    /// The string at `off` in the dynamic string table `tab` (from
-    /// [`Self::dynstr_checked`]).
+    /// The bytes of the dynamic string at `off` in the table `tab` (from
+    /// [`Self::dynstr_checked`]); whatever their encoding, they are the
+    /// string.
     ///
     /// # Errors
     /// An offset at or past the table's end ("string table index out of
-    /// bounds", the reference's message), or one that is not valid UTF-8.
-    pub fn dynstr_str<'t>(&self, tab: &'t [u8], off: u64) -> Result<&'t str> {
+    /// bounds", the reference's message).
+    pub fn dynstr_bytes<'t>(&self, tab: &'t [u8], off: u64) -> Result<&'t [u8]> {
         if usize_at(off) >= tab.len() {
             return Err(Error::Parse("string table index out of bounds".into()));
         }
-        cstr(tab, off).ok_or_else(|| Error::Parse("string table entry is not valid UTF-8".into()))
+        Ok(cstr_bytes(tab, off).unwrap_or(&[]))
+    }
+
+    /// [`Self::dynstr_bytes`] for display: the bytes as given when they are
+    /// UTF-8, each other byte as U+FFFD.
+    ///
+    /// # Errors
+    /// As [`Self::dynstr_bytes`].
+    pub fn dynstr_lossy<'t>(&self, tab: &'t [u8], off: u64) -> Result<std::borrow::Cow<'t, str>> {
+        Ok(String::from_utf8_lossy(self.dynstr_bytes(tab, off)?))
     }
 
     /// Bytes of the dynamic string table: from the `.dynamic`-linked section

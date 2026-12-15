@@ -23,7 +23,10 @@
 //!
 //! Both layouts write the section header table last, ending exactly at EOF
 //! (an overlay excepted: it stays last and the table goes right before it, or
-//! into the header LOAD).
+//! into the header LOAD), and both normalize note segments as the reference
+//! does: a `PT_NOTE` that covered several note sections becomes one segment
+//! per section, whether the notes moved or not. A rewrite that leaves the
+//! table's entries alone (nothing grew, nothing moved) normalizes nothing.
 //!
 //! Which sections move: those that grew or are new; everything an earlier run
 //! of this engine parked in an appended region (re-patching then reuses that
@@ -391,8 +394,7 @@ pub fn finalize(
 
 /// What a relayout of `image` (once `orig`) changed, for the output check:
 /// the segments it added, whether the interpreter path was rewritten or its
-/// section moved, whether the entry point moved, and whether anything of the
-/// dynamic section, its segment, its entries or `.dynstr` changed.
+/// section moved, and whether the entry point moved.
 fn touched(image: &ElfImage<'_>, orig: &ElfImage<'_>, new_loads: Vec<usize>) -> verify::Touched {
     let interp = image
         .find_section(".interp")
@@ -401,6 +403,8 @@ fn touched(image: &ElfImage<'_>, orig: &ElfImage<'_>, new_loads: Vec<usize>) -> 
             image.shdrs[i].offset != orig.shdrs[o].offset
                 || image.section_data[i] != orig.section_data[o]
         });
+    // The dynamic section against its segment and string table is only our
+    // doing once we moved or rewrote any of them.
     let moved = |name: &str| {
         image
             .find_section(name)
@@ -569,7 +573,7 @@ fn drop_emptied_loads(image: &mut ElfImage<'_>, base: &[usize]) {
                 && q.p_type != ir::pt::LOAD
                 && q.filesz != 0
                 && range.holds(q.vaddr)
-                && matches!(segment_follow(image, pi, base), Follow::Kept)
+                && segment_follow(image, pi, base).survives(base)
         });
         if is_load && Some(i) != keep && holds_moved && !holds_kept {
             image.phdrs.remove(i);
@@ -643,41 +647,46 @@ enum Follow {
     Kept,
     /// It framed exactly part of one relocated section: follow that section.
     Section(usize),
-    /// A note segment whose note sections all moved: span them where they are now.
+    /// A note segment over the note sections `first..=last` (address order):
+    /// it becomes one segment per note, each where its section is now.
     Notes { first: usize, last: usize },
-    /// A note segment over both moved and retained notes: it keeps the moved
-    /// ones and a new segment is added for the rest.
-    Split {
-        first: usize,
-        last: usize,
-        first_kept: usize,
-        last_kept: usize,
-    },
+}
+
+impl Follow {
+    /// Whether some byte the segment describes stays at its address.
+    fn survives(self, relocate: &[usize]) -> bool {
+        match self {
+            Follow::Kept => true,
+            Follow::Section(_) => false,
+            Follow::Notes { first, last } => (first..=last).any(|i| !relocate.contains(&i)),
+        }
+    }
 }
 
 fn segment_follow(image: &ElfImage<'_>, pi: usize, relocate: &[usize]) -> Follow {
     let p = &image.phdrs[pi];
+    // The interpreter and dynamic segments go with their sections by name,
+    // whatever bytes they happened to frame: a linker script can put other
+    // data under PT_INTERP, and the loader reads the section's path.
+    let named = match p.p_type {
+        ir::pt::INTERP => image.find_section(".interp"),
+        ir::pt::DYNAMIC => dyn_idx(image),
+        _ => None,
+    };
+    if let Some(i) = named {
+        return if relocate.contains(&i) {
+            Follow::Section(i)
+        } else {
+            Follow::Kept
+        };
+    }
     let Some(span) = seg_span(p) else {
         return Follow::Kept;
     };
     if p.p_type == ir::pt::NOTE {
         let inner = notes_in(image, Span::new(p.vaddr, p.vaddr + p.filesz));
-        if !inner.is_empty() {
-            let (moved, kept): (Vec<usize>, Vec<usize>) =
-                inner.iter().partition(|&&i| relocate.contains(&i));
-            return match (moved.first(), kept.first()) {
-                (Some(&first), None) => Follow::Notes {
-                    first,
-                    last: *moved.last().unwrap(),
-                },
-                (Some(&first), Some(&first_kept)) => Follow::Split {
-                    first,
-                    last: *moved.last().unwrap(),
-                    first_kept,
-                    last_kept: *kept.last().unwrap(),
-                },
-                (None, _) => Follow::Kept,
-            };
+        if let Some((&first, last)) = inner.first().zip(inner.last()) {
+            return Follow::Notes { first, last: *last };
         }
     }
     let followed = relocate
@@ -696,11 +705,18 @@ fn follow_table(image: &ElfImage<'_>, relocate: &[usize]) -> Vec<Follow> {
         .collect()
 }
 
-fn count_note_splits(image: &ElfImage<'_>, relocate: &[usize]) -> usize {
-    follow_table(image, relocate)
+/// How many table entries the note normalization adds: every `PT_NOTE` over
+/// note sections becomes one segment per section, moved or not.
+fn count_note_splits(image: &ElfImage<'_>) -> usize {
+    image
+        .phdrs
         .iter()
-        .filter(|f| matches!(f, Follow::Split { .. }))
-        .count()
+        .filter(|p| p.p_type == ir::pt::NOTE && p.filesz != 0)
+        // Notes are found by address, as the segment describes them.
+        .map(|p| notes_in(image, Span::new(p.vaddr, p.vaddr + p.filesz)).len())
+        // One of them keeps the segment's own entry.
+        .map(|n| n.saturating_sub(1))
+        .sum()
 }
 
 /// Lowest address of a byte of `f` that survives the relayout: a retained alloc
@@ -723,13 +739,24 @@ fn first_kept_addr(
     for (pi, p) in image.phdrs.iter().enumerate() {
         // The program header table moves to the header LOAD; everything else
         // that stays counts, even segments without a section behind them.
-        if pi != f
-            && !matches!(p.p_type, ir::pt::LOAD | ir::pt::PHDR)
-            && p.filesz != 0
-            && range.holds(p.vaddr)
-            && matches!(follows[pi], Follow::Kept)
+        if pi == f
+            || matches!(p.p_type, ir::pt::LOAD | ir::pt::PHDR)
+            || p.filesz == 0
+            || !range.holds(p.vaddr)
         {
-            see(p.vaddr);
+            continue;
+        }
+        match follows[pi] {
+            Follow::Kept => see(p.vaddr),
+            // Only the notes that stay count, at their own addresses.
+            Follow::Notes { first, last } => {
+                for (k, s) in image.shdrs[first..=last].iter().enumerate() {
+                    if !relocate.contains(&(first + k)) && range.holds(s.addr) {
+                        see(s.addr);
+                    }
+                }
+            }
+            Follow::Section(_) => {}
         }
     }
     if range.holds(image.ehdr.entry) {
@@ -970,7 +997,7 @@ fn relayout_shifted(
         .map(|&i| image.shdrs[i].addr.saturating_add(image.shdrs[i].size))
         .max();
     let relocate = relocation_set(image, &base, region_start, Some(f), cut, None);
-    let splits = count_note_splits(image, &relocate);
+    let splits = count_note_splits(image);
     let mut follows = follow_table(image, &relocate);
     let first_kept = first_kept_addr(image, f, &relocate, &follows);
     // In the file's current coordinates; the shift is added below.
@@ -1113,32 +1140,21 @@ fn grow_table(
     let phdr_size = codec::phdr_size(image.enc.class) as u64;
     let f = &image.phdrs[a];
     let start = f.vaddr.saturating_add(phoff.saturating_sub(f.offset));
-    // Fixed point: the table's new end decides which note segments split, and a
-    // split needs a table entry. Only the count is ratcheted up: a bigger table
-    // can only move more sections, and reserving an entry a split no longer
-    // needs is harmless.
-    let mut splits = 0usize;
-    let (mut relocate, mut pht_end);
-    loop {
-        let phnum = image.phdrs.len() + new_loads + splits;
-        pht_end = phoff + phnum as u64 * phdr_size;
-        let table = Span::new(start, start + phnum as u64 * phdr_size);
-        relocate = relocation_set(
-            image,
-            base,
-            region_start,
-            anchor,
-            Some(table.end),
-            Some(table),
-        );
-        if debug {
-            eprintln!("formatelf: table at {phoff:#x}..{pht_end:#x} moves {relocate:?}");
-        }
-        let n = count_note_splits(image, &relocate);
-        if n <= splits {
-            break;
-        }
-        splits = n;
+    // The note normalization adds a fixed number of entries, known up front.
+    let splits = count_note_splits(image);
+    let phnum = image.phdrs.len() + new_loads + splits;
+    let pht_end = phoff + phnum as u64 * phdr_size;
+    let table = Span::new(start, start + phnum as u64 * phdr_size);
+    let relocate = relocation_set(
+        image,
+        base,
+        region_start,
+        anchor,
+        Some(table.end),
+        Some(table),
+    );
+    if debug {
+        eprintln!("formatelf: table at {phoff:#x}..{pht_end:#x} moves {relocate:?}");
     }
     let follows = follow_table(image, &relocate);
     Some(Plan {
@@ -1187,7 +1203,7 @@ fn table_clear(image: &ElfImage<'_>, plan: &Plan) -> bool {
             Some(span) => {
                 matches!(p.p_type, ir::pt::PHDR | ir::pt::LOAD)
                     || !span.overlaps(table)
-                    || !matches!(plan.follows[pi], Follow::Kept)
+                    || !plan.follows[pi].survives(&plan.relocate)
             }
             None => true,
         });
@@ -1575,8 +1591,8 @@ fn span_sections(image: &ElfImage<'_>, first: usize, last: usize) -> (u64, u64, 
 }
 
 /// Re-point `PT_PHDR` (at `phdr_vaddr`, if it moved) and every segment that
-/// framed a relocated section; split note segments over both moved and retained
-/// notes, adding the retained half as a new entry. `extra` is the number of
+/// framed a relocated section; turn every note segment into one segment per
+/// note section, adding the extra ones as new entries. `extra` is the number of
 /// segments the caller is about to add, so `PT_PHDR` gets the final table size.
 fn sync_segments(
     image: &mut ElfImage<'_>,
@@ -1610,28 +1626,26 @@ fn sync_segments(
                 set_segment(&mut image.phdrs[pi], off, addr, size);
             }
             Follow::Notes { first, last } => {
-                let (off, addr, size) = span_sections(image, first, last);
-                set_segment(&mut image.phdrs[pi], off, addr, size);
-            }
-            Follow::Split {
-                first,
-                last,
-                first_kept,
-                last_kept,
-            } => {
-                let (off, addr, size) = span_sections(image, first, last);
-                set_segment(&mut image.phdrs[pi], off, addr, size);
-                let (off, addr, size) = span_sections(image, first_kept, last_kept);
-                added.push(Phdr {
-                    p_type,
-                    flags,
-                    offset: off,
-                    vaddr: addr,
-                    paddr: addr,
-                    filesz: size,
-                    memsz: size,
-                    align,
-                });
+                // One segment per note, as the reference normalizes them:
+                // the first keeps this entry, the others are added behind
+                // the table (room for them was reserved).
+                for (k, i) in (first..=last).enumerate() {
+                    let (off, addr, size) = span_sections(image, i, i);
+                    if k == 0 {
+                        set_segment(&mut image.phdrs[pi], off, addr, size);
+                    } else {
+                        added.push(Phdr {
+                            p_type,
+                            flags,
+                            offset: off,
+                            vaddr: addr,
+                            paddr: addr,
+                            filesz: size,
+                            memsz: size,
+                            align,
+                        });
+                    }
+                }
             }
             Follow::Kept => {}
         }

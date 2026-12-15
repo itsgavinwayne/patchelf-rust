@@ -94,6 +94,19 @@ const SPECS: &[(&str, &str, &str, &[&str])] = &[
             "-Wl,--version-script={samples}/sample_verlib.map",
         ],
     ),
+    // Two note sections under one `PT_NOTE` (lld merges them), in the first
+    // `PT_LOAD`.
+    (
+        "exe-notes-le",
+        "x86_64-linux-gnu",
+        "sample.c",
+        &[
+            "-fPIE",
+            "-pie",
+            "-Wl,--build-id=sha1",
+            "-Wl,-rpath,/opt/custom/lib",
+        ],
+    ),
 ];
 
 /// Fixtures that link against one built above. `{dir}` and `{samples}` in the
@@ -344,8 +357,60 @@ fn dir() -> &'static Path {
                 "zig cc failed for {name} ({target})"
             );
         }
+        build_late_notes(&d, &samples, &cache);
         d
     })
+}
+
+/// `exe-late-notes-le`: `sample_notes.c` and `sample_notes.s` linked with the
+/// `sample_notes.ld` linker script (two note sections in the data segment under
+/// one `PT_NOTE`, one in the header segment), so note segments can be watched
+/// through a relayout that moves only some of them.
+fn build_late_notes(d: &Path, samples: &Path, cache: &Path) {
+    const NAME: &str = "exe-late-notes-le";
+    let out = d.join(NAME);
+    if out.exists() {
+        return;
+    }
+    let zig = |args: &[&str]| {
+        Command::new("zig")
+            .arg("cc")
+            .arg("-target")
+            .arg("x86_64-linux-gnu")
+            .args(args)
+            .env("ZIG_GLOBAL_CACHE_DIR", cache)
+            .status()
+            .expect("run zig cc")
+            .success()
+    };
+    let c_o = d.join("sample_notes.o");
+    let s_o = d.join("sample_notes_s.o");
+    assert!(zig(&[
+        "-c",
+        "-o",
+        c_o.to_str().unwrap(),
+        samples.join("sample_notes.c").to_str().unwrap()
+    ]));
+    assert!(zig(&[
+        "-c",
+        "-o",
+        s_o.to_str().unwrap(),
+        samples.join("sample_notes.s").to_str().unwrap()
+    ]));
+    let script = format!("-Wl,-T,{}", samples.join("sample_notes.ld").display());
+    assert!(zig(&[
+        "-fPIE",
+        "-pie",
+        "-nostartfiles",
+        script.as_str(),
+        "-o",
+        out.to_str().unwrap(),
+        c_o.to_str().unwrap(),
+        s_o.to_str().unwrap(),
+        "-lc",
+    ]));
+    let _ = std::fs::remove_file(c_o);
+    let _ = std::fs::remove_file(s_o);
 }
 
 /// Paths to all generated fixtures.
@@ -354,5 +419,6 @@ pub fn samples() -> Vec<PathBuf> {
         .iter()
         .chain(SPECS_LINKED)
         .map(|(name, ..)| dir().join(name))
+        .chain(std::iter::once(dir().join("exe-late-notes-le")))
         .collect()
 }

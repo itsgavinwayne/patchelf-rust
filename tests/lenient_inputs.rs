@@ -1,7 +1,8 @@
 //! Inputs the reference accepts and we used to refuse (upstream's
-//! no-rpath-pie-powerpc, no-rpath-sparc, phdr-corruption, empty-note and
-//! no-dynamic-section): a writable and executable `PT_LOAD`, segments that are
-//! not page-congruent, an entry point outside any executable segment, a
+//! no-rpath-pie-powerpc, no-rpath-sparc, phdr-corruption, empty-note,
+//! contiguous-note-sections and no-dynamic-section): a writable and executable
+//! `PT_LOAD`, segments that are not page-congruent, an entry point outside any
+//! executable segment, a `PT_INTERP` that frames other bytes than `.interp`, a
 //! `.dynamic` that `strip --only-keep-debug` turned into `SHT_NOBITS`. The
 //! engine takes the input's properties as they are and only validates what it
 //! lays down itself. Each case starts from a fixture and patches header bytes
@@ -9,8 +10,8 @@
 
 mod fixtures;
 
-use fixtures::{assert_runs, copy, ours, patch, sample, zig_available};
-use formatelf::ir::{pf, pt, sht};
+use fixtures::{assert_runs, copy, copy_from, ours, patch, sample, zig_available};
+use formatelf::ir::{pf, pt, shf, sht};
 use formatelf::parser;
 use std::path::Path;
 use std::process::Command;
@@ -155,6 +156,53 @@ fn entry_outside_executable_load_is_taken_as_is() {
     assert_eq!(read(&file).ehdr.entry, entry, "entry changed");
 }
 
+/// A `PT_INTERP` that frames other bytes than `.interp` (a linker script can
+/// put a note there) is accepted, and once `.interp` moves the segment frames
+/// the section, as the reference's output does.
+#[test]
+fn interp_segment_follows_the_interp_section() {
+    if !zig_available() {
+        return;
+    }
+    let file = copy("exe-notes-le", "interp-frame");
+    let mut data = std::fs::read(&file).unwrap();
+    let img = parser::parse(&data).unwrap();
+    let note = img.find_section(".note.ABI-tag").unwrap();
+    let interp = img
+        .phdrs
+        .iter()
+        .position(|p| p.p_type == pt::INTERP)
+        .unwrap();
+    let (n_off, n_addr, n_size) = {
+        let s = &img.shdrs[note];
+        (s.offset, s.addr, s.size)
+    };
+    let (off_at, va_at, sz_at) = (
+        phdr_field(&img, interp, "offset"),
+        phdr_field(&img, interp, "vaddr"),
+        phdr_field(&img, interp, "filesz"),
+    );
+    drop(img);
+    set_u64(&mut data, off_at, n_off);
+    set_u64(&mut data, va_at, n_addr);
+    set_u64(&mut data, sz_at, n_size);
+    std::fs::write(&file, &data).unwrap();
+
+    let (ok, err) = run(&["--set-interpreter", "/lib/ld-linux-x86-64.so.2"], &file);
+    assert!(ok, "refused: {err}");
+    let img = read(&file);
+    let i = img.find_section(".interp").unwrap();
+    let seg = img.phdrs.iter().find(|p| p.p_type == pt::INTERP).unwrap();
+    assert_eq!(
+        (seg.offset, seg.vaddr, seg.filesz),
+        (img.shdrs[i].offset, img.shdrs[i].addr, img.shdrs[i].size)
+    );
+    assert_eq!(
+        formatelf::ir::cstr(&img.section_data[i], 0),
+        Some("/lib/ld-linux-x86-64.so.2")
+    );
+}
+
 /// A `.dynamic` turned into `SHT_NOBITS` (`strip --only-keep-debug`, with the
 /// segment emptied): `--print-rpath` prints an empty rpath, as the reference
 /// does, and the other reads behave as on any file without dynamic entries.
@@ -213,6 +261,72 @@ fn nobits_dynamic_prints_an_empty_rpath() {
     let (ok, err) = run(&["--print-execstack"], &file);
     assert!(ok, "{err}");
     assert!(!run(&["--set-rpath", "/x"], &file).0, "nothing to edit");
+}
+
+/// The reference rewrites the segment table of a relaid-out file so that every
+/// `PT_NOTE` covers exactly one note section, moved or not.
+#[test]
+fn every_note_gets_its_own_segment() {
+    if !zig_available() {
+        return;
+    }
+    let notes = |img: &formatelf::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
+        img.phdrs
+            .iter()
+            .filter(|p| p.p_type == pt::NOTE)
+            .map(|p| (p.offset, p.filesz))
+            .collect()
+    };
+    let sections = |img: &formatelf::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
+        (0..img.shdrs.len())
+            .filter(|&i| img.shdrs[i].sh_type == sht::NOTE && img.shdrs[i].flags & shf::ALLOC != 0)
+            .map(|i| (img.shdrs[i].offset, img.shdrs[i].size))
+            .collect()
+    };
+
+    // Both notes move with the first `PT_LOAD`: one segment each.
+    let file = copy("exe-notes-le", "notes-moved");
+    let before = read(&file);
+    assert_eq!(
+        notes(&before).len(),
+        1,
+        "fixture: one PT_NOTE over two notes"
+    );
+    assert_eq!(sections(&before).len(), 2);
+    drop(before);
+    patch(&file, &["--set-rpath", &long_rpath()]);
+    let after = read(&file);
+    let mut n = notes(&after);
+    let mut s = sections(&after);
+    n.sort_unstable();
+    s.sort_unstable();
+    assert_eq!(n, s, "one PT_NOTE per note section");
+    assert_eq!(n.len(), 2);
+    drop(after);
+    assert_runs(&file);
+
+    // The notes in the data segment stay, the one in the header segment moves:
+    // the kept pair is split where it is.
+    let file = copy_from(&sample("exe-late-notes-le"), "notes-mixed");
+    let before = read(&file);
+    assert_eq!(notes(&before).len(), 2, "fixture: a lone note and a pair");
+    assert_eq!(sections(&before).len(), 3);
+    drop(before);
+    patch(&file, &["--set-rpath", &long_rpath()]);
+    let after = read(&file);
+    let mut n = notes(&after);
+    let mut s = sections(&after);
+    n.sort_unstable();
+    s.sort_unstable();
+    assert_eq!(n, s, "one PT_NOTE per note section, kept ones included");
+    drop(after);
+    assert_runs(&file);
+
+    // A rewrite that leaves the table alone (nothing grew) normalizes nothing.
+    let file = copy("exe-notes-le", "notes-kept");
+    patch(&file, &["--set-rpath", "/x"]);
+    let after = read(&file);
+    assert_eq!(notes(&after).len(), 1, "no relayout, no normalization");
 }
 
 /// A relayout the engine refuses leaves the input untouched and no temporary

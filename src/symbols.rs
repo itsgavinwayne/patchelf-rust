@@ -73,6 +73,11 @@ const SORT_THRESHOLD: usize = 16;
 /// out byte-identical to the reference's, which is what the differential test
 /// compares. Returns `order` with `order[new_position] == old_position`.
 ///
+/// The model was fitted to the reference binary's output (the `.dynsym` order
+/// it produces for known inputs; the checked vectors below are from that);
+/// no code of the reference or of the C++ standard library it links was
+/// read for it, and nothing here is named after theirs.
+///
 /// Quicksort down to [`SORT_THRESHOLD`] items, pivot = the median of the
 /// second, middle and last item moved to the front, depth-limited to
 /// `2 * log2(n)` with a heapsort fallback; then an insertion sort (guarded

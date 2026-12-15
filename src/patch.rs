@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::cli::Operation;
 use crate::error::{Error, Result};
-use crate::ops::{Modifiers, Report, apply};
+use crate::ops::{Modifiers, Report, apply_all};
 use crate::{layout, parser};
 
 /// Apply `ops` to an ELF already held in `data`, streaming the result to a temp
@@ -26,9 +26,7 @@ pub fn patch_data(
     };
     let mut image = parser::parse(data)?;
     let mut report = Report::default();
-    for op in ops {
-        apply(&mut image, op, mods, &mut report)?;
-    }
+    apply_all(&mut image, ops, mods, &mut report)?;
 
     // Plan before creating the temp file, so an output out of proportion with
     // its input is refused before anything is written.

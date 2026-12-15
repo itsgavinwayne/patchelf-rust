@@ -251,10 +251,11 @@ fn add_note_section(image: &mut ElfImage<'_>, note: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Drop the note section, the `PT_NOTE` that frames it and a `PT_LOAD` that
-/// held nothing but the note (the reference gives the note its own), and
-/// renumber what referred to the sections after it. The note's bytes become a
-/// dead range the layout engine writes as zeros.
+/// Drop the note section, the `PT_NOTE` that frames it (or the placeholder
+/// of a note added in this run and not yet placed) and a `PT_LOAD` that held
+/// nothing but the note (the reference gives the note its own), and renumber
+/// what referred to the sections after it. The note's bytes become a dead
+/// range the layout engine writes as zeros.
 pub(crate) fn remove(image: &mut ElfImage<'_>) {
     let Some(idx) = image.find_section(SECTION) else {
         return;
@@ -293,8 +294,16 @@ impl Range {
 fn drop_note_segments(image: &mut ElfImage<'_>, s: &ir::Shdr) {
     let file = Range::of(s.offset, s.size);
     let mem = Range::of(s.addr, s.size);
+    // A note this run added and never placed (size 0) has the placeholder
+    // PT_NOTE that [`add_note_section`] pushed for it, all zero but its type
+    // and alignment; it goes with the section rather than staying in the
+    // table as a segment of no bytes at address 0.
+    let placeholder = s.size == 0;
     let mut kept = Vec::with_capacity(image.phdrs.len());
     for p in std::mem::take(&mut image.phdrs) {
+        if placeholder && p.p_type == ir::pt::NOTE && p.filesz == 0 && p.memsz == 0 {
+            continue;
+        }
         if p.p_type == ir::pt::NOTE && p.filesz != 0 {
             let seg = Range::of(p.offset, p.filesz);
             if seg.start <= file.start && file.end <= seg.end {

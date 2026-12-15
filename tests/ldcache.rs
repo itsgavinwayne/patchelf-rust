@@ -467,6 +467,172 @@ fn a_dedicated_load_for_the_note_goes_with_it() {
     assert_runs(&bin);
 }
 
+/// A `--build-resolution-cache` that precedes the edits in the same command
+/// describes the file the command leaves behind, as with the reference: the
+/// edits run first and the cache is built last, instead of being built and
+/// then dropped by them (which also left a zero-length `PT_NOTE`, the
+/// unplaced note's placeholder, in the table).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_cache_requested_before_the_edits_describes_the_result() {
+    use formatelf::cli::Operation;
+    use formatelf::ir::pt;
+    if !fixtures::zig_available() {
+        return;
+    }
+    let dir = libdir("ldcache-order");
+    let rpath = dir.to_str().unwrap();
+    let src = sample("exe-dyn-le");
+    let (_, base_segs, _) = shape(&{
+        let b = copy("exe-dyn-le", "ldcache-order-base");
+        patch(&b, &["--set-rpath", rpath]);
+        b
+    });
+
+    // Cache, then a new run path: one note, resolved against the new path.
+    let bin = copy("exe-dyn-le", "ldcache-order-set");
+    let out = tmp("ldcache-order-set.out");
+    let (ok, err) = try_patch(&[
+        "--build-resolution-cache",
+        "--set-rpath",
+        rpath,
+        "--output",
+        out.to_str().unwrap(),
+        bin.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        shape(&out).1,
+        base_segs + 1,
+        "one PT_NOTE for the note, no stray segment"
+    );
+    let img = parse(&out);
+    assert_eq!(img.section_data[note(&img)], expected_note(&img));
+    assert!(
+        img.phdrs
+            .iter()
+            .all(|p| p.p_type != pt::NOTE || p.filesz != 0),
+        "no zero-length PT_NOTE"
+    );
+
+    // Cache, then a library removed: the note does not name it.
+    let bin = copy("exe-dyn-le", "ldcache-order-rm");
+    let out = tmp("ldcache-order-rm.out");
+    let (ok, err) = try_patch(&[
+        "--build-resolution-cache",
+        "--remove-needed",
+        "libpthread.so.0",
+        "--set-rpath",
+        rpath,
+        "--output",
+        out.to_str().unwrap(),
+        bin.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    let img = parse(&out);
+    let desc = img.section_data[note(&img)].to_vec();
+    assert!(
+        !desc.windows(11).any(|w| w == b"libpthread"),
+        "a removed library is cached"
+    );
+    assert_eq!(desc, expected_note(&img));
+    assert_eq!(shape(&out).1, base_segs + 1);
+
+    // The reference builds the same note from the same command.
+    let note_of = |bin_tool: &Path, args: &[&str], tag: &str| -> Vec<u8> {
+        let out = tmp(&format!("ldcache-order-{tag}.out"));
+        let mut all: Vec<&str> = args.to_vec();
+        all.extend(["--output", out.to_str().unwrap(), src.to_str().unwrap()]);
+        let o = Command::new(bin_tool).args(&all).status().unwrap();
+        assert!(o.success(), "{tag}: {}", bin_tool.display());
+        let img = parse(&out);
+        img.section_data[note(&img)].to_vec()
+    };
+    if let Some(reference) = fixtures::guard() {
+        for (tag, args) in [
+            (
+                "set",
+                vec!["--build-resolution-cache", "--set-rpath", rpath],
+            ),
+            (
+                "rm",
+                vec![
+                    "--build-resolution-cache",
+                    "--remove-needed",
+                    "libpthread.so.0",
+                    "--set-rpath",
+                    rpath,
+                ],
+            ),
+        ] {
+            assert_eq!(
+                note_of(ours(), &args, &format!("ours-{tag}")),
+                note_of(&reference, &args, &format!("ref-{tag}")),
+                "note differs from the reference's ({tag})"
+            );
+        }
+    }
+
+    // Through the library, op by op: a cache built before an edit is dropped
+    // by it, placeholder and all.
+    let mut img = parse(&{
+        let b = copy("exe-dyn-le", "ldcache-order-lib");
+        patch(&b, &["--set-rpath", rpath]);
+        b
+    });
+    let mut report = formatelf::ops::Report::default();
+    let mods = formatelf::ops::Modifiers::default();
+    formatelf::ops::apply(
+        &mut img,
+        &Operation::BuildResolutionCache,
+        &mods,
+        &mut report,
+    )
+    .unwrap();
+    let with_placeholder = img.phdrs.len();
+    assert!(
+        img.phdrs
+            .iter()
+            .any(|p| p.p_type == pt::NOTE && p.filesz == 0),
+        "the placeholder"
+    );
+    formatelf::ops::apply(
+        &mut img,
+        &Operation::SetRpath("/elsewhere".into()),
+        &mods,
+        &mut report,
+    )
+    .unwrap();
+    assert!(img.find_section(".note.nixos.ldcache").is_none());
+    assert_eq!(
+        img.phdrs.len(),
+        with_placeholder - 1,
+        "the placeholder went with the note"
+    );
+    assert!(
+        img.phdrs
+            .iter()
+            .all(|p| p.p_type != pt::NOTE || p.filesz != 0)
+    );
+    // While apply_all, the order the command line uses, builds it last.
+    let mut img = parse(&{
+        let b = copy("exe-dyn-le", "ldcache-order-lib2");
+        patch(&b, &["--set-rpath", rpath]);
+        b
+    });
+    formatelf::ops::apply_all(
+        &mut img,
+        &[
+            Operation::BuildResolutionCache,
+            Operation::SetRpath(rpath.to_owned()),
+        ],
+        &mods,
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(img.section_data[note(&img)], expected_note(&img));
+}
+
 #[test]
 fn the_note_follows_the_reference_for_hints() {
     let Some(reference) = fixtures::guard() else {

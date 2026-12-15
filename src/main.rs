@@ -103,9 +103,7 @@ fn run(args: &cli::Args) -> error::Result<()> {
             return Err(Error::Unsupported("wrong ELF type".into()));
         }
         let mut report = formatelf::ops::Report::default();
-        for op in &args.ops {
-            formatelf::ops::apply(&mut image, op, &mods, &mut report)?;
-        }
+        formatelf::ops::apply_all(&mut image, &args.ops, &mods, &mut report)?;
         for line in report.lines {
             println!("{line}");
         }

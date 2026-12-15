@@ -97,6 +97,34 @@ pub fn apply(
     Ok(())
 }
 
+/// Apply `ops` to `image` in order, except that a `--build-resolution-cache`
+/// runs after every edit of the run path and the `DT_NEEDED` set in the same
+/// command, as the reference does: its cache describes the file the command
+/// leaves behind, not the one it found, and the edits would otherwise drop
+/// the note they just saw built.
+///
+/// # Errors
+/// As [`apply`], for the first op that fails.
+pub fn apply_all(
+    image: &mut ElfImage<'_>,
+    ops: &[Operation],
+    mods: &Modifiers,
+    report: &mut Report,
+) -> Result<()> {
+    let mut caches = 0;
+    for op in ops {
+        if matches!(op, Operation::BuildResolutionCache) {
+            caches += 1;
+        } else {
+            apply(image, op, mods, report)?;
+        }
+    }
+    for _ in 0..caches {
+        apply(image, &Operation::BuildResolutionCache, mods, report)?;
+    }
+    Ok(())
+}
+
 /// Run an edit of the run path or the `DT_NEEDED` set, then drop the
 /// ld-cache note once it changed either: the note records what the run path
 /// resolves to, and a cache for another run path would mislead the loader. An

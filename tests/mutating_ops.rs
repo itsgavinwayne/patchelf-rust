@@ -85,6 +85,120 @@ fn replace_needed_changes_entry() {
     assert!(!after.lines().any(|l| l == first));
 }
 
+/// Names in the `.gnu.version_r` records of `file`, in order.
+fn verneed_files(file: &Path) -> Vec<String> {
+    use formatelf::ir::sht;
+    let buf = std::fs::read(file).unwrap();
+    let img = formatelf::parser::parse(&buf).unwrap();
+    let big = img.enc.endian == formatelf::ir::Endian::Big;
+    let u32_at = |b: &[u8], o: usize| {
+        let a = b[o..o + 4].try_into().unwrap();
+        if big {
+            u32::from_be_bytes(a)
+        } else {
+            u32::from_le_bytes(a)
+        }
+    };
+    let dynstr = img.dynstr().unwrap();
+    let Some(v) = img.shdrs.iter().position(|s| s.sh_type == sht::GNU_VERNEED) else {
+        return Vec::new();
+    };
+    let data = &img.section_data[v];
+    let mut names = Vec::new();
+    let mut off = 0;
+    while let Some(rec) = data.get(off..off + 16) {
+        names.push(
+            formatelf::ir::cstr(dynstr, u64::from(u32_at(rec, 4)))
+                .unwrap()
+                .to_owned(),
+        );
+        let next = u32_at(rec, 12) as usize;
+        if next < 16 {
+            break;
+        }
+        off += next;
+    }
+    names
+}
+
+/// Run `file` with `dir` on `LD_LIBRARY_PATH`, skipping when its loader is
+/// absent (the `x86_64` fixtures do not run on other hosts).
+fn assert_runs_with_libdir(file: &Path, dir: &Path) {
+    let buf = std::fs::read(file).unwrap();
+    let img = formatelf::parser::parse(&buf).unwrap();
+    if let Some(seg) = img
+        .phdrs
+        .iter()
+        .find(|p| p.p_type == formatelf::ir::pt::INTERP)
+    {
+        let interp = String::from_utf8_lossy(
+            &buf[usize::try_from(seg.offset).unwrap()
+                ..usize::try_from(seg.offset + seg.filesz).unwrap()],
+        )
+        .trim_end_matches('\0')
+        .to_string();
+        if !Path::new(&interp).exists() {
+            eprintln!(
+                "skipping exec of {}: loader {interp} absent",
+                file.display()
+            );
+            return;
+        }
+    }
+    let status = Command::new(file)
+        .env("LD_LIBRARY_PATH", dir)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "{} failed to run: {status:?}",
+        file.display()
+    );
+}
+
+/// `--replace-needed` repoints the `.gnu.version_r` records naming the old
+/// library too: the loader matches them against the objects it loaded, and
+/// glibc aborts on a record naming a library that is not there.
+#[test]
+fn replace_needed_keeps_version_needs_consistent() {
+    let Some(reference) = guard() else { return };
+    let src = sample("exe-ver-le");
+    assert_eq!(
+        verneed_files(&src),
+        vec!["libver.so.1".to_string(), "libc.so.6".to_string()]
+    );
+
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replace-ver");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::copy(sample("so-ver-le"), tmp.join("libver-renamed.so.1")).unwrap();
+    let bin = copy("exe-ver-le", "replace-ver");
+    patch(
+        &bin,
+        &["--replace-needed", "libver.so.1", "libver-renamed.so.1"],
+    );
+
+    assert_eq!(
+        verneed_files(&bin),
+        vec!["libver-renamed.so.1".to_string(), "libc.so.6".to_string()]
+    );
+    let needed = out(&reference, "--print-needed", &bin);
+    assert!(needed.lines().any(|l| l == "libver-renamed.so.1"));
+    assert_runs_with_libdir(&bin, &tmp);
+
+    // The reference makes the same edit; both outputs name the new library
+    // everywhere the old one was named.
+    let theirs = copy("exe-ver-le", "replace-ver-ref");
+    assert!(
+        Command::new(&reference)
+            .args(["--replace-needed", "libver.so.1", "libver-renamed.so.1"])
+            .arg(&theirs)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(verneed_files(&theirs), verneed_files(&bin));
+}
+
 #[test]
 fn remove_rpath_clears_runpath_keeps_needed() {
     let Some(reference) = guard() else { return };

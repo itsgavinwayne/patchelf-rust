@@ -147,6 +147,10 @@ pub mod sht {
     pub const NOBITS: u32 = 8;
     pub const REL: u32 = 9;
     pub const DYNSYM: u32 = 11;
+    pub const GNU_VERSYM: u32 = 0x6fff_ffff;
+    pub const GNU_VERNEED: u32 = 0x6fff_fffe;
+    pub const GNU_VERDEF: u32 = 0x6fff_fffd;
+    pub const GNU_HASH: u32 = 0x6fff_ffef;
 }
 
 pub mod shf {

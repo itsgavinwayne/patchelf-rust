@@ -82,7 +82,30 @@ const SPECS: &[(&str, &str, &str, &[&str])] = &[
         "sample_bun.c",
         &["-no-pie", "-fno-pie"],
     ),
+    // A library with a version script: its dependents carry a `.gnu.version_r`
+    // record naming it (`libver.so.1`).
+    (
+        "so-ver-le",
+        "x86_64-linux-gnu",
+        "sample_verlib.c",
+        &[
+            "-shared",
+            "-Wl,-soname,libver.so.1",
+            "-Wl,--version-script={samples}/sample_verlib.map",
+        ],
+    ),
 ];
+
+/// Fixtures that link against one built above. `{dir}` and `{samples}` in the
+/// flags stand for the fixture and source directories, and each `LINKS` entry
+/// is a symlink in the fixture directory first (so `-lver` finds `so-ver-le`).
+const LINKS: &[(&str, &str)] = &[("libver.so", "so-ver-le")];
+const SPECS_LINKED: &[(&str, &str, &str, &[&str])] = &[(
+    "exe-ver-le",
+    "x86_64-linux-gnu",
+    "sample_vermain.c",
+    &["-fPIE", "-pie", "-L{dir}", "-lver", "-Wl,-rpath,{dir}"],
+)];
 
 /// The formatelf binary under test.
 pub fn ours() -> &'static Path {
@@ -280,21 +303,46 @@ fn dir() -> &'static Path {
             .join("samples");
         std::fs::create_dir_all(&d).unwrap();
         let cache = d.join(".zig-cache");
+        let build = |out: &Path, target: &str, src: &str, extra: &[&str]| {
+            let flags: Vec<String> = extra
+                .iter()
+                .map(|f| {
+                    f.replace("{dir}", d.to_str().unwrap())
+                        .replace("{samples}", samples.to_str().unwrap())
+                })
+                .collect();
+            Command::new("zig")
+                .args(["cc", "-target", target])
+                .args(&flags)
+                .arg(samples.join(src))
+                .arg("-o")
+                .arg(out)
+                .env("ZIG_GLOBAL_CACHE_DIR", &cache)
+                .status()
+                .expect("run zig cc")
+        };
         for (name, target, src, extra) in SPECS {
             let out = d.join(name);
             if out.exists() {
                 continue;
             }
-            let status = Command::new("zig")
-                .args(["cc", "-target", target])
-                .args(*extra)
-                .arg(samples.join(src))
-                .arg("-o")
-                .arg(&out)
-                .env("ZIG_GLOBAL_CACHE_DIR", &cache)
-                .status()
-                .expect("run zig cc");
-            assert!(status.success(), "zig cc failed for {name} ({target})");
+            assert!(
+                build(&out, target, src, extra).success(),
+                "zig cc failed for {name} ({target})"
+            );
+        }
+        for (link, target) in LINKS {
+            let _ = std::os::unix::fs::symlink(target, d.join(link));
+        }
+        for (name, target, src, extra) in SPECS_LINKED {
+            let out = d.join(name);
+            if out.exists() {
+                continue;
+            }
+            assert!(
+                build(&out, target, src, extra).success(),
+                "zig cc failed for {name} ({target})"
+            );
         }
         d
     })
@@ -302,5 +350,9 @@ fn dir() -> &'static Path {
 
 /// Paths to all generated fixtures.
 pub fn samples() -> Vec<PathBuf> {
-    SPECS.iter().map(|(name, ..)| dir().join(name)).collect()
+    SPECS
+        .iter()
+        .chain(SPECS_LINKED)
+        .map(|(name, ..)| dir().join(name))
+        .collect()
 }

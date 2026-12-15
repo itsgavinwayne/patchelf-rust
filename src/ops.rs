@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::cli::Operation;
 use crate::error::{Error, Result};
-use crate::ir::{self, ElfImage, dt};
+use crate::ir::{self, ElfImage, dt, sht};
 
 /// Output from `--print-*` operations.
 #[derive(Debug, Default)]
@@ -200,7 +200,7 @@ fn remove_needed(image: &mut ElfImage<'_>, lib: &str) -> Result<()> {
 fn replace_needed(image: &mut ElfImage<'_>, old: &str, new: &str) -> Result<()> {
     require_dynamic(image)?;
     let dynstr_idx = dynstr_section(image)?;
-    let matches: Vec<usize> = image
+    let needed: Vec<usize> = image
         .dynamic
         .iter()
         .enumerate()
@@ -208,14 +208,78 @@ fn replace_needed(image: &mut ElfImage<'_>, old: &str, new: &str) -> Result<()> 
         .filter(|(_, d)| ir::cstr(&image.section_data[dynstr_idx], d.val) == Some(old))
         .map(|(i, _)| i)
         .collect();
-    if matches.is_empty() {
+    // The version-need records name the library each set of versions is
+    // imported from separately from `DT_NEEDED`; the loader matches that name
+    // against the objects it loaded, so a stale one breaks version lookup
+    // (glibc aborts on it).
+    let verneed = verneed_section(image);
+    let records: Vec<usize> = verneed
+        .into_iter()
+        .flat_map(|v| {
+            let data = &image.section_data[v];
+            verneed_records(data, image.enc.endian)
+                .into_iter()
+                .filter(|&off| {
+                    ir::cstr(
+                        &image.section_data[dynstr_idx],
+                        u64::from(verneed_file(data, image.enc.endian, off)),
+                    ) == Some(old)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if needed.is_empty() && records.is_empty() {
         return Ok(());
     }
     let off = dynstr_append(image.section_data[dynstr_idx].to_mut(), new);
-    for i in matches {
+    for i in needed {
         image.dynamic[i].val = off;
     }
+    if let Some(v) = verneed {
+        let new = u32::try_from(off)
+            .map_err(|_| Error::Parse(".dynstr exceeds 32-bit vn_file range".into()))?;
+        let data = image.section_data[v].to_mut();
+        for off in records {
+            image.enc.endian.write_u32(data, off + VN_FILE, new);
+        }
+    }
     Ok(())
+}
+
+/// The `.gnu.version_r` section, found by type so a renamed section still
+/// counts.
+fn verneed_section(image: &ElfImage<'_>) -> Option<usize> {
+    image
+        .shdrs
+        .iter()
+        .position(|s| s.sh_type == sht::GNU_VERNEED)
+}
+
+/// Size of an `Elf_Verneed` record (`vn_version`, `vn_cnt`, `vn_file`, `vn_aux`,
+/// `vn_next`), the same in both classes, and the offset of `vn_file` in it.
+const VERNEED_LEN: usize = 16;
+const VN_FILE: usize = 4;
+
+/// Offsets of the `Elf_Verneed` records in `.gnu.version_r`: chained by
+/// `vn_next` until a record whose `vn_next` is 0. A chain that runs out of the
+/// section ends the walk, and so does a step that would not advance.
+fn verneed_records(data: &[u8], e: ir::Endian) -> Vec<usize> {
+    let mut offs = Vec::new();
+    let mut off = 0;
+    while let Some(rec) = data.get(off..off + VERNEED_LEN) {
+        offs.push(off);
+        let next = e.read_u32(rec, 12) as usize;
+        if next < VERNEED_LEN {
+            break;
+        }
+        off += next;
+    }
+    offs
+}
+
+/// `vn_file` of the record at `off`: an offset into `.dynstr`.
+fn verneed_file(data: &[u8], e: ir::Endian, off: usize) -> u32 {
+    e.read_u32(data, off + VN_FILE)
 }
 
 /// Set the `.gnu.version` entry to 1 (`VER_NDX_GLOBAL`) for every dynamic symbol
@@ -417,8 +481,11 @@ fn os_abi_name(abi: u8) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{abi_code, execstack_char, os_abi_name, with_execstack};
-    use crate::ir::{Phdr, pf, pt};
+    use super::{
+        VN_FILE, abi_code, execstack_char, os_abi_name, verneed_file, verneed_records,
+        with_execstack,
+    };
+    use crate::ir::{self, Phdr, pf, pt};
 
     /// Each ABI name maps to a distinct code, and that code names it back.
     #[test]
@@ -473,5 +540,73 @@ mod tests {
         // Setting is idempotent, and clearing preserves the other bits.
         assert_eq!(with_execstack(rw | pf::X, true), rw | pf::X);
         assert_eq!(with_execstack(rw | pf::X, false), rw);
+    }
+
+    /// Two version-need records, the first naming `libdep.so.0` at offset 1
+    /// and the second `libc.so.6` at 13, each followed by one aux entry.
+    fn verneed(e: ir::Endian) -> Vec<u8> {
+        let mut v = Vec::new();
+        for (file, next) in [(1u32, 32u32), (13, 0)] {
+            let w16 = |x: u16, v: &mut Vec<u8>| {
+                let mut b = [0u8; 2];
+                e.write_u16(&mut b, 0, x);
+                v.extend(b);
+            };
+            let w32 = |x: u32, v: &mut Vec<u8>| {
+                let mut b = [0u8; 4];
+                e.write_u32(&mut b, 0, x);
+                v.extend(b);
+            };
+            w16(1, &mut v); // vn_version
+            w16(1, &mut v); // vn_cnt
+            w32(file, &mut v);
+            w32(16, &mut v); // vn_aux
+            w32(next, &mut v);
+            w32(0x08a1_2f70, &mut v); // vna_hash
+            w16(0, &mut v); // vna_flags
+            w16(3, &mut v); // vna_other
+            w32(23, &mut v); // vna_name -> LIBDEP_1.0
+            w32(0, &mut v); // vna_next
+        }
+        v
+    }
+
+    /// Only the records naming the replaced library are repointed, in either
+    /// byte order; a truncated section still yields its first record.
+    #[test]
+    fn verneed_records_follow_the_renamed_library() {
+        // "renamed" sits at offset 34.
+        let dynstr = b"\0libdep.so.0\0libc.so.6\0LIBDEP_1.0\0renamed\0";
+        for e in [ir::Endian::Little, ir::Endian::Big] {
+            let mut v = verneed(e);
+            assert_eq!(verneed_records(&v, e), vec![0, 32]);
+            let names = |d: &[u8]| -> Vec<&str> {
+                verneed_records(d, e)
+                    .into_iter()
+                    .map(|off| ir::cstr(dynstr, u64::from(verneed_file(d, e, off))).unwrap())
+                    .collect()
+            };
+            assert_eq!(names(&v), vec!["libdep.so.0", "libc.so.6"]);
+            let matched: Vec<usize> = verneed_records(&v, e)
+                .into_iter()
+                .filter(|&off| {
+                    ir::cstr(dynstr, u64::from(verneed_file(&v, e, off))) == Some("libdep.so.0")
+                })
+                .collect();
+            assert_eq!(matched, vec![0]);
+            for off in matched {
+                e.write_u32(&mut v, off + VN_FILE, 34);
+            }
+            assert_eq!(names(&v), vec!["renamed", "libc.so.6"]);
+            // A truncated section: the first record is still found, the walk
+            // stops where the bytes end.
+            let mut t = verneed(e);
+            t.truncate(40);
+            assert_eq!(verneed_records(&t, e), vec![0]);
+            // A chain that does not advance stops the walk.
+            let mut l = verneed(e);
+            e.write_u32(&mut l, 12, 4);
+            assert_eq!(verneed_records(&l, e), vec![0]);
+        }
     }
 }

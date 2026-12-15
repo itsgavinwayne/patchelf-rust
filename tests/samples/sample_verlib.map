@@ -1,0 +1,1 @@
+LIBVER_1.0 { global: ver_value; local: *; };

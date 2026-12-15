@@ -231,86 +231,142 @@ where
     Ok(Parsed::Run(args))
 }
 
-/// The usage text, for a program invoked as `argv0` (as on the command line).
-/// The reference's wording and layout (a tab after the bracket, a second one
-/// for the short entries), which users and completion scripts match, plus
-/// our own `--set-entry-stub`.
+/// The usage text, for a program going by `name`: one line per option, in
+/// the order the reference lists them (completion scripts match the names
+/// and argument placeholders), each described in this program's words, with
+/// our own `--set-entry-stub` after `--set-interpreter`.
 #[must_use]
-pub fn help(argv0: &str) -> String {
-    let mut s = format!("syntax: {argv0}\n");
+pub fn help(name: &str) -> String {
+    let mut s = format!("syntax: {name}\n");
+    // The widest option with its brackets and indentation, plus a gap.
+    let column = OPTIONS
+        .iter()
+        .map(|(opt, _)| opt.len() + 6)
+        .max()
+        .unwrap_or(0)
+        + 2;
     for (opt, text) in OPTIONS {
-        s.push_str("  [--");
-        s.push_str(opt);
-        s.push(']');
-        s.push_str(text);
+        let line = format!("  [--{opt}]");
+        s.push_str(&line);
+        if !text.is_empty() {
+            s.extend(std::iter::repeat_n(' ', column - line.len()));
+            s.push_str(text);
+        }
         s.push('\n');
     }
     s.push_str("  FILENAME...\n");
     s
 }
 
-/// `(option with its argument placeholder, what follows the bracket)`, in
-/// the reference's order.
+/// `(option with its argument placeholder, what it does)`, in the
+/// reference's order.
 const OPTIONS: &[(&str, &str)] = &[
-    ("set-interpreter FILENAME", ""),
+    (
+        "set-interpreter FILENAME",
+        "Sets the ELF interpreter, the dynamic loader the kernel starts the program with",
+    ),
     (
         "set-entry-stub FILE",
-        "\t\tMakes the position-independent code in FILE the program's entry point",
+        "Makes the position-independent code in FILE the program's entry point",
     ),
-    ("page-size SIZE", ""),
-    ("print-interpreter", ""),
-    ("print-os-abi", "\t\tPrints 'EI_OSABI' field of ELF header"),
+    (
+        "page-size SIZE",
+        "Page size of the target machine, a power of two from 4096 to 2097152 (default: the \
+         input's architecture)",
+    ),
+    ("print-interpreter", "Prints the interpreter path"),
+    ("print-os-abi", "Prints the EI_OSABI byte of the ELF header"),
     (
         "set-os-abi ABI",
-        "\t\tSets 'EI_OSABI' field of ELF header to ABI.",
+        "Sets EI_OSABI to the named ABI (sysv, hp-ux, netbsd, linux, gnu, freebsd, ...)",
+    ),
+    ("print-soname", "Prints DT_SONAME, if the object has one"),
+    (
+        "set-soname SONAME",
+        "Sets or adds DT_SONAME on a shared object",
     ),
     (
-        "print-soname",
-        "\t\tPrints 'DT_SONAME' entry of .dynamic section. Raises an error if DT_SONAME doesn't \
-         exist",
+        "set-rpath RPATH",
+        "Replaces the run path with RPATH, a colon-separated list of directories (DT_RPATH \
+         rather than DT_RUNPATH with --force-rpath)",
     ),
-    ("set-soname SONAME", "\t\tSets 'DT_SONAME' entry to SONAME."),
-    ("set-rpath RPATH", ""),
-    ("add-rpath RPATH", ""),
-    ("remove-rpath", ""),
-    ("shrink-rpath", ""),
+    ("add-rpath RPATH", "Appends RPATH to the run path"),
+    ("remove-rpath", "Deletes DT_RPATH and DT_RUNPATH"),
+    (
+        "shrink-rpath",
+        "Drops the run path directories that hold none of the needed libraries",
+    ),
     (
         "allowed-rpath-prefixes PREFIXES",
-        "\t\tWith '--shrink-rpath', reject rpath entries not starting with the allowed prefix",
+        "With --shrink-rpath, also drops the run path entries that start with none of the \
+         colon-separated PREFIXES",
     ),
-    ("print-rpath", ""),
-    ("force-rpath", ""),
-    ("add-needed LIBRARY", ""),
-    ("remove-needed LIBRARY", ""),
-    ("replace-needed LIBRARY NEW_LIBRARY", ""),
-    ("print-needed", ""),
-    ("no-default-lib", ""),
+    (
+        "print-rpath",
+        "Prints DT_RUNPATH, or DT_RPATH when there is no DT_RUNPATH",
+    ),
+    (
+        "force-rpath",
+        "Uses the obsolete DT_RPATH rather than DT_RUNPATH",
+    ),
+    ("add-needed LIBRARY", "Adds LIBRARY as a DT_NEEDED entry"),
+    (
+        "remove-needed LIBRARY",
+        "Removes the DT_NEEDED entry naming LIBRARY",
+    ),
+    (
+        "replace-needed LIBRARY NEW_LIBRARY",
+        "Repoints the DT_NEEDED entry for LIBRARY, and its version-need record, to \
+         NEW_LIBRARY",
+    ),
+    ("print-needed", "Prints the DT_NEEDED entries, one per line"),
+    (
+        "no-default-lib",
+        "Marks the object so the loader skips its default library search paths (DF_1_NODEFLIB)",
+    ),
     (
         "no-sort",
-        "\t\tDo not sort program+section headers; useful for debugging patchelf.",
+        "Accepted for compatibility: headers are never reordered",
     ),
-    ("clear-symbol-version SYMBOL", ""),
-    ("add-debug-tag", ""),
-    ("build-resolution-cache", ""),
+    (
+        "clear-symbol-version SYMBOL",
+        "Makes the dynamic symbol SYMBOL unversioned",
+    ),
+    (
+        "add-debug-tag",
+        "Adds DT_DEBUG when the dynamic section lacks it",
+    ),
+    (
+        "build-resolution-cache",
+        "Records where the run path resolves each needed library in a .note.nixos.ldcache \
+         note",
+    ),
     (
         "print-execstack",
-        "\t\tPrints whether the object requests an executable stack",
+        "Prints whether PT_GNU_STACK requests an executable stack",
     ),
-    ("clear-execstack", ""),
-    ("set-execstack", ""),
+    (
+        "clear-execstack",
+        "Clears the executable-stack flag of PT_GNU_STACK, adding the header if needed",
+    ),
+    (
+        "set-execstack",
+        "Sets the executable-stack flag of PT_GNU_STACK, adding the header if needed",
+    ),
     (
         "rename-dynamic-symbols NAME_MAP_FILE",
-        "\tRenames dynamic symbols. The map file should contain two symbols (old_name new_name) \
-         per line",
+        "Renames dynamic symbols as NAME_MAP_FILE says, one \"old new\" pair per line",
     ),
     (
         "no-clobber-old-sections",
-        "\t\tDo not clobber old section values - only use when the binary expects to find section \
-         info at the old location.",
+        "Keeps the bytes of moved sections where they were instead of zeroing them",
     ),
-    ("output FILE", ""),
-    ("debug", ""),
-    ("version", ""),
+    (
+        "output FILE",
+        "Writes the result to FILE rather than in place",
+    ),
+    ("debug", "Explains the relayout on stderr"),
+    ("version", "Prints the version"),
 ];
 
 #[cfg(test)]
@@ -494,12 +550,28 @@ mod tests {
         assert!(parse(os(&["--force-rpath", "--set-rpath", "/x", "main"])).is_ok());
     }
 
-    /// The usage lists every option the parser knows, and nothing else.
+    /// The usage lists every option the parser knows, one bracketed line
+    /// each in the table's order, and the FILENAME line; the descriptions are
+    /// this program's, so none of the reference's sentences is to be found.
     #[test]
     fn help_lists_every_option() {
         let text = help("patchelf");
-        assert!(text.starts_with("syntax: patchelf\n  [--set-interpreter FILENAME]\n"));
-        assert!(text.ends_with("  [--version]\n  FILENAME...\n"));
+        assert!(text.starts_with("syntax: patchelf\n"), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), OPTIONS.len() + 2, "{text}");
+        assert_eq!(lines.last(), Some(&"  FILENAME..."), "{text}");
+        for (i, (opt, _)) in OPTIONS.iter().enumerate() {
+            let line = lines[i + 1];
+            assert!(
+                line.starts_with(&format!("  [--{opt}]")),
+                "line {}: {line:?}",
+                i + 1
+            );
+            assert!(
+                line.ends_with(']') || line[6 + opt.len()..].starts_with("  "),
+                "{line:?}"
+            );
+        }
         for name in [
             "set-interpreter",
             "interpreter",
@@ -542,6 +614,5 @@ mod tests {
             }
         }
         assert!(option("interp").is_none());
-        assert!(text.contains("[--no-sort]\t\tDo not sort program+section headers"));
     }
 }

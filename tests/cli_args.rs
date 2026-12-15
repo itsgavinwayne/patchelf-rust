@@ -22,33 +22,72 @@ fn quoted(o: &Output) -> String {
     )
 }
 
-/// The usage text, on stderr, naming the program as itself.
+/// The usage text, on stderr, naming the program as itself: one bracketed
+/// line per option, in the reference's order (completion scripts match the
+/// names and argument placeholders), with this program's own descriptions.
 #[test]
-fn usage_is_the_references_on_stderr() {
+fn usage_is_on_stderr_and_lists_every_option() {
     for (args, code) in [(vec!["--help"], 0), (vec!["-h"], 0), (vec![], 1)] {
         let o = run(&args);
         assert_eq!(o.status.code(), Some(code), "{}", quoted(&o));
-        assert!(o.stdout.is_empty(), "{}", quoted(&o));
+        assert_eq!(o.stdout, b"", "{}", quoted(&o));
         let err = String::from_utf8_lossy(&o.stderr);
         // Named for what it is: formatelf, however cargo spelled its path.
         assert!(err.starts_with("syntax: formatelf\n"), "{err}");
-        assert!(err.ends_with("  [--version]\n  FILENAME...\n"), "{err}");
-        // The reference's wording, tabs included, for the entries it describes.
-        for line in [
-            "  [--print-os-abi]\t\tPrints 'EI_OSABI' field of ELF header",
-            "  [--set-os-abi ABI]\t\tSets 'EI_OSABI' field of ELF header to ABI.",
-            "  [--no-sort]\t\tDo not sort program+section headers; useful for debugging patchelf.",
-            "  [--allowed-rpath-prefixes PREFIXES]\t\tWith '--shrink-rpath', reject rpath entries \
-             not starting with the allowed prefix",
-            "  [--print-execstack]\t\tPrints whether the object requests an executable stack",
-        ] {
-            assert!(
-                err.contains(&format!("{line}\n")),
-                "{line:?} missing from {err}"
-            );
-        }
         // syntax, 32 options and the FILENAME line.
         assert_eq!(err.lines().count(), 34, "{err}");
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.last(), Some(&"  FILENAME..."), "{err}");
+        // Every option of the reference, with its argument placeholder, as
+        // its own line; nothing else on the line's bracketed part.
+        for (i, opt) in [
+            "set-interpreter FILENAME",
+            "set-entry-stub FILE",
+            "page-size SIZE",
+            "print-interpreter",
+            "print-os-abi",
+            "set-os-abi ABI",
+            "print-soname",
+            "set-soname SONAME",
+            "set-rpath RPATH",
+            "add-rpath RPATH",
+            "remove-rpath",
+            "shrink-rpath",
+            "allowed-rpath-prefixes PREFIXES",
+            "print-rpath",
+            "force-rpath",
+            "add-needed LIBRARY",
+            "remove-needed LIBRARY",
+            "replace-needed LIBRARY NEW_LIBRARY",
+            "print-needed",
+            "no-default-lib",
+            "no-sort",
+            "clear-symbol-version SYMBOL",
+            "add-debug-tag",
+            "build-resolution-cache",
+            "print-execstack",
+            "clear-execstack",
+            "set-execstack",
+            "rename-dynamic-symbols NAME_MAP_FILE",
+            "no-clobber-old-sections",
+            "output FILE",
+            "debug",
+            "version",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = lines[i + 1];
+            assert!(
+                line.starts_with(&format!("  [--{opt}]")),
+                "line {}: {line:?}",
+                i + 1
+            );
+            assert!(
+                line.ends_with(']') || line[6 + opt.len()..].starts_with("  "),
+                "{line:?}"
+            );
+        }
     }
     // --help and --version win over the rest of the command line.
     assert_eq!(run(&["--help", "--version"]).stdout, b"");

@@ -4,7 +4,7 @@
 
 use crate::codec;
 use crate::error::{Error, Result};
-use crate::ir::{Class, DynEntry, Ehdr, ElfImage, Encoding, Phdr, Shdr, dt, pt, sht, usize_at};
+use crate::ir::{Class, DynEntry, Ehdr, ElfImage, Encoding, Phdr, Shdr, dt, et, pt, sht, usize_at};
 
 fn slice<'a>(data: &'a [u8], off: u64, len: u64, what: &str) -> Result<&'a [u8]> {
     let off = usize_at(off);
@@ -69,12 +69,24 @@ fn table<'a>(data: &'a [u8], off: u64, count: u64, size: u64, what: &str) -> Res
     })
 }
 
+/// Whether `data`'s header says it is an executable or a shared object (the
+/// types patching is defined on), read from the header alone, before any
+/// table: the reference refuses other types before it looks further.
+///
+/// # Errors
+/// As [`codec::read_ehdr`]: the file has no ELF header.
+pub fn is_executable_type(data: &[u8]) -> Result<bool> {
+    let (ehdr, ..) = codec::read_ehdr(data)?;
+    Ok(ehdr.e_type == et::EXEC || ehdr.e_type == et::DYN)
+}
+
 /// # Errors
 /// Returns an error if `data` is not a well-formed ELF object.
 pub fn parse(data: &[u8]) -> Result<ElfImage<'_>> {
     let (mut ehdr, enc, raw_phnum, raw_shnum) = codec::read_ehdr(data)?;
     let (phnum, shnum) = resolve_counts(data, enc, &mut ehdr, raw_phnum, raw_shnum)?;
 
+    codec::check_phentsize(&ehdr, enc, phnum)?;
     let phsize = codec::phdr_size(enc.class) as u64;
     let phbytes = table(data, ehdr.phoff, phnum, phsize, "program header table")?;
     let mut phdrs = Vec::with_capacity(usize_at(phnum));

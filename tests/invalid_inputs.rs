@@ -424,6 +424,39 @@ fn header_corruptions_are_refused_in_the_references_words() {
         &with(16, &4u16.to_le_bytes()),
         "wrong ELF type",
     );
+    // The reference's order (report/review-fixes/hdr-order.txt): the
+    // length before EI_CLASS, the magic after the length, EI_VERSION before
+    // EI_CLASS and EI_DATA, the type before the tables.
+    let both = |at: usize, bytes: &[u8], at2: usize, bytes2: &[u8]| {
+        let mut d = with(at, bytes);
+        d[at2..at2 + bytes2.len()].copy_from_slice(bytes2);
+        d
+    };
+    let mut short = b.data[..51].to_vec();
+    short[4] = 1; // a 32-bit class, whose 52 bytes 51 is still short of
+    check("short-51-class1", &short, "missing ELF header");
+    check("bad-magic-full", &with(0, b"\0"), "not an ELF executable");
+    check(
+        "class-and-version",
+        &both(4, &[5], 6, &[0]),
+        "unsupported ELF version",
+    );
+    check(
+        "data-and-version",
+        &both(5, &[3], 6, &[0]),
+        "unsupported ELF version",
+    );
+    check(
+        "class-and-data",
+        &both(4, &[5], 5, &[3]),
+        "ELF executable is not 32 or 64 bit",
+    );
+    let mut rel = with(16, &1u16.to_le_bytes());
+    rel[40..48].copy_from_slice(&max64); // and a section table past the end
+    check("etype-before-tables", &rel, "wrong ELF type");
+    let mut rel = with(16, &1u16.to_le_bytes());
+    rel[54..56].copy_from_slice(&0u16.to_le_bytes()); // and a bad e_phentsize
+    check("etype-before-phentsize", &rel, "wrong ELF type");
     check(
         "phoff-huge",
         &with(32, &max64),

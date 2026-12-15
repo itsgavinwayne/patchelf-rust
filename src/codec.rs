@@ -48,9 +48,25 @@ fn narrow(v: u64, field: &str) -> Result<u32> {
         .map_err(|_| Error::Serialize(format!("{field} value {v:#x} overflows 32-bit ELF field")))
 }
 
-/// The reference's wording for a header that is not one, kept for scripts
-/// and users that match on it.
+/// The reference's wording for a file too short for an ELF header, and for
+/// one of a header's length without the magic; kept for scripts and users
+/// that match on them.
 pub(crate) const MISSING_HEADER: &str = "missing ELF header";
+pub(crate) const NOT_ELF: &str = "not an ELF executable";
+
+/// Whether the program headers have the class's entry size. Checked when the
+/// program header table is read, after the header's ident and the file's
+/// type, as the reference orders it.
+///
+/// # Errors
+/// `e_phentsize` is not the class's program header size while there are
+/// program headers.
+pub(crate) fn check_phentsize(ehdr: &Ehdr, enc: Encoding, phnum: u64) -> Result<()> {
+    if usize::from(ehdr.phentsize) != phdr_size(enc.class) && phnum != 0 {
+        return Err(Error::Parse("program headers have wrong size".into()));
+    }
+    Ok(())
+}
 
 /// Whether the section headers have the class's entry size. Checked when
 /// the section header table is read, after the program header table, as the
@@ -70,16 +86,30 @@ pub(crate) fn check_shentsize(ehdr: &Ehdr, enc: Encoding) -> Result<()> {
 
 /// Returns the decoded header, its encoding, and the raw `(e_phnum, e_shnum)`
 /// table counts (needed by the parser; not stored in the IR since the
-/// serializer derives them from vector lengths). The ident and the entry
-/// sizes are checked as the reference checks them, with its messages.
+/// serializer derives them from vector lengths). The ident is checked as the
+/// reference checks it, with its messages; the entry sizes by
+/// [`check_phentsize`] and [`check_shentsize`], when the tables are read.
 ///
 /// # Errors
 /// A file shorter than an ELF header or without the magic, an `EI_CLASS`,
 /// `EI_DATA` or `EI_VERSION` it does not know, or entry sizes that do not
 /// match the class.
 pub(crate) fn read_ehdr(data: &[u8]) -> Result<(Ehdr, Encoding, u16, u16)> {
-    if data.len() < 16 || &data[..4] != b"\x7fELF" {
+    // The reference's order (report/review-fixes/hdr-order.txt): the header's
+    // length first, sized by the class byte (an unknown class counts as
+    // 64-bit), then the magic, then EI_VERSION, EI_CLASS and EI_DATA.
+    let need = match data.get(4) {
+        Some(1) => ehdr_size(Class::Elf32),
+        _ => ehdr_size(Class::Elf64),
+    };
+    if data.len() < need {
         return Err(Error::Parse(MISSING_HEADER.into()));
+    }
+    if &data[..4] != b"\x7fELF" {
+        return Err(Error::Parse(NOT_ELF.into()));
+    }
+    if data[6] != 1 {
+        return Err(Error::Unsupported("unsupported ELF version".into()));
     }
     let class = match data[4] {
         1 => Class::Elf32,
@@ -93,16 +123,10 @@ pub(crate) fn read_ehdr(data: &[u8]) -> Result<(Ehdr, Encoding, u16, u16)> {
     let endian = match data[5] {
         1 => Endian::Little,
         2 => Endian::Big,
-        // The reference reads the byte order before it looks at the type,
-        // and reports an unknown one under its "wrong type" message.
+        // The reference reports an unknown byte order under its "wrong
+        // type" message.
         _ => return Err(Error::Unsupported("wrong ELF type".into())),
     };
-    if data[6] != 1 {
-        return Err(Error::Unsupported("unsupported ELF version".into()));
-    }
-    if data.len() < ehdr_size(class) {
-        return Err(Error::Parse(MISSING_HEADER.into()));
-    }
     let e = endianness(endian);
     let mut ident = [0u8; 16];
     ident.copy_from_slice(&data[..16]);
@@ -149,9 +173,6 @@ pub(crate) fn read_ehdr(data: &[u8]) -> Result<(Ehdr, Encoding, u16, u16)> {
         }
     };
 
-    if usize::from(ehdr.phentsize) != phdr_size(class) && phnum != 0 {
-        return Err(Error::Parse("program headers have wrong size".into()));
-    }
     Ok((ehdr, Encoding { class, endian }, phnum, shnum))
 }
 

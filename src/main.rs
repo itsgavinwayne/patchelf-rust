@@ -97,11 +97,13 @@ fn run(args: &cli::Args) -> error::Result<()> {
                 source.into()
             },
         })?;
-        let mut image = formatelf::parser::parse(&data)?;
-        let t = image.ehdr.e_type;
-        if t != formatelf::ir::et::EXEC && t != formatelf::ir::et::DYN {
+        // The type is judged before the tables are read, as the reference
+        // judges it: a relocatable object with a bad table is "wrong ELF
+        // type", not a table out of bounds.
+        if !formatelf::parser::is_executable_type(&data)? {
             return Err(Error::Unsupported("wrong ELF type".into()));
         }
+        let mut image = formatelf::parser::parse(&data)?;
         let mut report = formatelf::ops::Report::default();
         formatelf::ops::apply_all(&mut image, &args.ops, &mods, &mut report)?;
         for line in report.lines {

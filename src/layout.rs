@@ -79,10 +79,7 @@ impl Span {
     fn overlaps(self, other: Span) -> bool {
         self.start < other.end && other.start < self.end
     }
-}
 
-/// File range of a section's contents; `None` for `SHT_NOBITS` or empty ones.
-impl Span {
     /// The same range moved `by` bytes later.
     fn shifted(self, by: u64) -> Span {
         Span::new(self.start.saturating_add(by), self.end.saturating_add(by))
@@ -207,6 +204,7 @@ fn live_ranges(image: &ElfImage<'_>, tail_at: Option<u64>) -> Vec<Span> {
     live
 }
 
+/// File range of a section's contents; `None` for `SHT_NOBITS` or empty ones.
 fn file_span(s: &Shdr) -> Option<Span> {
     (s.sh_type != sht::NOBITS && s.size != 0)
         .then(|| Span::new(s.offset, s.offset.saturating_add(s.size)))

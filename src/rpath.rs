@@ -136,10 +136,8 @@ pub(crate) fn set(image: &mut ElfImage<'_>, new: &str, force: bool) -> Result<()
         }
     }
 
-    let reuse = existing
-        .first()
-        .map(|&i| ir::usize_at(image.dynamic[i].val));
-    let off = dynstr_set(image.section_data[dynstr_idx].to_mut(), reuse, new);
+    let old = existing.first().map(|&i| image.dynamic[i].val);
+    let off = dynstr_set(image, dynstr_idx, old, &existing, new);
     if existing.is_empty() {
         image.dynamic.insert(
             0,

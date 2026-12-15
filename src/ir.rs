@@ -18,6 +18,14 @@ pub enum Endian {
 /// Fixed-width integer access into a byte buffer in this byte order. Panics on
 /// out-of-bounds, matching slice indexing; callers stay within sized records.
 impl Endian {
+    pub(crate) fn read_u16(self, b: &[u8], o: usize) -> u16 {
+        let a = b[o..o + 2].try_into().unwrap();
+        match self {
+            Endian::Big => u16::from_be_bytes(a),
+            Endian::Little => u16::from_le_bytes(a),
+        }
+    }
+
     #[must_use]
     pub(crate) fn read_u32(self, b: &[u8], o: usize) -> u32 {
         let a = b[o..o + 4].try_into().unwrap();

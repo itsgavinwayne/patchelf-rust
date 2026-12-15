@@ -343,7 +343,7 @@ const OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "print-execstack",
-        "Prints whether PT_GNU_STACK requests an executable stack",
+        "Prints the executable-stack request of PT_GNU_STACK (X, - or ? without the header)",
     ),
     (
         "clear-execstack",

@@ -462,11 +462,15 @@ fn header_corruptions_are_refused_in_the_references_words() {
         &with(32, &max64),
         "program header table out of bounds",
     );
-    check(
-        "phnum-huge",
-        &with(56, &0xffffu16.to_le_bytes()),
-        "program header table out of bounds",
+    // A count of 0xffff is read literally (PN_XNUM with no real count in
+    // section 0); the table is placed at the file's end so that it runs past
+    // it whatever the fixture's size (a 0xffff-entry table fits in a 4 MB one).
+    let mut d = with(
+        32,
+        &u64::try_from(b.data.len() - 2 * 56).unwrap().to_le_bytes(),
     );
+    d[56..58].copy_from_slice(&0xffffu16.to_le_bytes());
+    check("phnum-huge", &d, "program header table out of bounds");
     check(
         "shoff-huge",
         &with(40, &max64),

@@ -84,6 +84,44 @@ or the reference is absent.
 that differs from the reference's is listed in
 [docs/known-differences.md](docs/known-differences.md).
 
+### Testing against patchelf's own suite
+
+`scripts/run-upstream-suite.sh` runs the test suite that ships with
+[NixOS/patchelf](https://github.com/NixOS/patchelf) against one formatelf
+binary. It clones patchelf at the reference version (0.19.3, or `--ref`),
+bootstraps it, builds the suite's fixture programs with `make`, installs the
+binary under test as `src/patchelf` (the file every test runs) and runs
+`make -C tests check`:
+
+```sh
+scripts/run-upstream-suite.sh                        # target/release/formatelf
+scripts/run-upstream-suite.sh path/to/formatelf --out results/
+scripts/run-upstream-suite.sh --src ~/src/patchelf   # an existing checkout;
+                                                     # its src/patchelf is restored
+```
+
+It needs bash, git, make, autoconf, automake, a C and a C++ compiler,
+binutils and coreutils; zsh, gzip and lld/gold/mold are optional (the tests
+that need them skip). Each test runs under `ulimit -f 1048576; ulimit -t 30`
+and the whole run under `ulimit -t 300` and a timeout, so a runaway binary
+can neither fill the disk nor hang the suite. The per-test logs and
+automake's summary go to the `--out` directory (default
+`target/upstream-suite/<arch>`), followed by a tally.
+
+Expected results, the reference's own on the same host (one count per test
+file; automake's summary line counts one test twice and says 75):
+
+| Host | passed | failed | skipped |
+|---|---|---|---|
+| aarch64 Linux | 65 | 0 | 9 |
+| x86_64 Linux in a container | 69 | 0 | 5 |
+| x86_64 Linux, native, with lld | 70 | 0 | 4 |
+
+The skips are upstream's own gates (32-bit binaries, MIPS, `uname -m`
+checks, linkers, zsh, gzip), not formatelf's.
+
+
+
 ### Fuzzing
 
 `cargo-fuzz` targets cover the read path (`parse`), the write path (`mutate`),

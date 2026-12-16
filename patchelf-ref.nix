@@ -1,19 +1,21 @@
-# Reference patchelf for the differential test oracle. Its extension flags
-# (--build-resolution-cache, --rename-dynamic-symbols) are not yet in nixpkgs,
-# so the fork is pinned as a fixed-output fetch instead of a flake input.
+# Reference patchelf for the differential tests: the release the behaviour is
+# aligned with (its own test suite is run by scripts/run-upstream-suite.sh).
+# Nixpkgs' patchelf follows its own schedule, so the release is pinned as a
+# fixed-output fetch instead of taken from nixpkgs.
 {
+  lib,
   stdenv,
   fetchFromGitHub,
   autoreconfHook,
 }:
 stdenv.mkDerivation {
   pname = "patchelf-reference";
-  version = "0.19.0-unstable-2024-bd64dc7";
+  version = "0.19.3";
   src = fetchFromGitHub {
     owner = "NixOS";
     repo = "patchelf";
-    rev = "bd64dc797410234cd70eb19ed7cd914e7f2b0afb";
-    hash = "sha256-e+wuH9u4accYUS7Ll99LGK0EbuFffmDvLnWtly0koqA=";
+    rev = "2b4b49d36b62690860414dd127f567be4f1f3208";
+    hash = "sha256-jeHuH5wi8yEs148ApY636xkVhp4jT5tRZHTluW4AQtY=";
   };
   nativeBuildInputs = [ autoreconfHook ];
   doCheck = false;

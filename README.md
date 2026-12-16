@@ -80,7 +80,9 @@ committed). The differential tests compare output byte-for-byte against a
 reference patchelf, built from `patchelf-ref.nix` and named by
 `PATCHELF_REFERENCE`; they skip themselves, saying so on stderr, when `zig`
 or the reference is absent.
-`PATCHELF_REFERENCE` overrides the reference binary's path.
+`PATCHELF_REFERENCE` overrides the reference binary's path. The behaviour
+that differs from the reference's is listed in
+[docs/known-differences.md](docs/known-differences.md).
 
 ### Fuzzing
 

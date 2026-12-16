@@ -4,6 +4,16 @@ A reimplementation of [patchelf](https://github.com/NixOS/patchelf) in Rust:
 modify the dynamic linker, RPATH, and other ELF metadata of executables and
 shared libraries.
 
+This is a fork of [Mic92/formatelf](https://github.com/Mic92/formatelf). It
+passes the test suite of patchelf 0.19.3 with the same per-test results as
+the reference on every architecture it has been run on (see
+[Testing against patchelf's own suite](#testing-against-patchelfs-own-suite)):
+the layout engine was reworked so that the output no longer depends on the
+input's `.bss`, `strip` and `objcopy` accept it, and the program header table
+stays where binutils expect it, and the options follow the reference's
+behaviour, observed as a black box. What still differs is listed in
+[docs/known-differences.md](docs/known-differences.md).
+
 It is CLI-compatible with patchelf and the Nix package installs a `patchelf`
 symlink, so it works as a drop-in replacement. Invoked under that name
 (anything whose `argv[0]` is `patchelf` or `patchelf-<version>`), it answers
@@ -20,8 +30,8 @@ hook's) is a different command line with its own conventions: it takes
 ## Install
 
 ```sh
-nix build github:Mic92/formatelf      # result/bin/formatelf (+ patchelf symlink)
-nix run  github:Mic92/formatelf -- --version
+nix build github:itsgavinwayne/formatelf      # result/bin/formatelf (+ patchelf symlink)
+nix run  github:itsgavinwayne/formatelf -- --version
 ```
 
 To build without the `patchelf` symlink:
@@ -119,8 +129,6 @@ file; automake's summary line counts one test twice and says 75):
 
 The skips are upstream's own gates (32-bit binaries, MIPS, `uname -m`
 checks, linkers, zsh, gzip), not formatelf's.
-
-
 
 ### Fuzzing
 

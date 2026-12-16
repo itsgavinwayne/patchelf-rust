@@ -41,12 +41,22 @@ fn patch(file: &Path, args: &[&str]) {
 }
 
 /// entry lies 16 bytes into the one executable `PT_LOAD` that maps the stub
-/// section, no segment is W+X, and the header names the original entry.
+/// section, no segment is W+X, the header names the original entry, and the
+/// section holds the stub file's bytes.
 fn assert_stub_layout(file: &Path, original_entry: u64) {
     let data = std::fs::read(file).unwrap();
     let img = parser::parse(&data).unwrap();
     let idx = img.find_section(stub::SECTION).expect("stub section");
     let s = &img.shdrs[idx];
+    // The stub file and the fixture copy are two files; when their paths once
+    // collided the fixture itself was installed as the stub and every host that
+    // could run it crashed at e_entry, while the others skipped the run silently.
+    let installed = &img.section_data[idx];
+    assert!(
+        installed.starts_with(b"TESTSTUB"),
+        "not the stub file's bytes"
+    );
+    assert_eq!(&installed[16..], STUB_CODE, "not the stub file's bytes");
     assert_eq!(img.ehdr.entry, s.addr + stub::CODE_OFFSET);
     let covering: Vec<_> = img
         .phdrs
@@ -77,7 +87,9 @@ fn check(fixture: &str) {
     }
     let stub = stub_file(fixture);
     let stub = stub.to_str().unwrap();
-    let bin = copy(fixture, "stub");
+    // Not "stub": that copy would land on the stub file's own path,
+    // <tmp>/<fixture>.stub, and replace the stub with the fixture.
+    let bin = copy(fixture, "entry-stub");
     let entry = original_entry(&bin);
     let interp = out(ours(), "--print-interpreter", &bin);
 

@@ -123,10 +123,16 @@ fn run(args: &cli::Args) -> error::Result<()> {
 }
 
 /// Plan the relayout first, so an output out of proportion with its input is
-/// refused before any file is created; then stream the patched image to a temp
-/// file beside `dest` and atomically rename it into place: the input mmap stays
-/// valid (the target is never truncated under us) and a crash can never leave
-/// a half-written binary. A failed write drops the temp file unwritten.
+/// refused before any file is created; then write the patched image to `dest`.
+///
+/// A `dest` that exists and is not the input itself is written into, as the
+/// reference writes it: the inode, the mode, the hard links and any symlink to
+/// it survive, and a device stays one (upstream's invalid-elf.sh writes its
+/// output to /dev/null). A `dest` that does not exist is created with the
+/// input's mode. When `dest` is the input, the image goes to a temp file beside
+/// it that is renamed into place: the input mmap stays valid (the target is
+/// never truncated under us) and a crash can never leave a half-written binary.
+/// A failed write drops the temp file unwritten.
 fn write_output(
     image: &mut formatelf::ir::ElfImage<'_>,
     data: &[u8],
@@ -134,6 +140,7 @@ fn write_output(
     src: &std::fs::File,
     dest: &std::path::Path,
 ) -> error::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let io = |source: std::io::Error| Error::Io {
         path: dest.to_path_buf(),
         source: source.into(),
@@ -145,24 +152,50 @@ fn write_output(
         args.debug,
         args.no_clobber_old_sections,
     )?;
-    let dir = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+    let src_meta = src.metadata().ok();
+    let dest_meta = std::fs::metadata(dest).ok();
+    let same_file = match (&src_meta, &dest_meta) {
+        (Some(s), Some(d)) => s.dev() == d.dev() && s.ino() == d.ino(),
+        _ => false,
+    };
+    if same_file {
+        let dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+        {
+            let mut out = std::io::BufWriter::new(tmp.as_file_mut());
+            formatelf::layout::write(image, data, &placement, &mut out)?;
+            std::io::Write::flush(&mut out).map_err(io)?;
+        }
+        // Carry over the input's mode; the temp file is created 0600.
+        if let Some(meta) = &src_meta {
+            let _ = tmp.as_file().set_permissions(meta.permissions());
+        }
+        tmp.persist(dest).map_err(|e| Error::Io {
+            path: dest.to_path_buf(),
+            source: e.error.into(),
+        })?;
+        return Ok(());
+    }
+    // Open (through a symlink) and truncate: a no-op on a device. Creating
+    // covers a dangling symlink to the file the reference would create.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dest)
+        .map_err(io)?;
+    let mut out = std::io::BufWriter::new(&file);
+    formatelf::layout::write(image, data, &placement, &mut out)?;
+    std::io::Write::flush(&mut out).map_err(io)?;
+    if dest_meta.is_none()
+        && let Some(meta) = &src_meta
     {
-        let mut out = std::io::BufWriter::new(tmp.as_file_mut());
-        formatelf::layout::write(image, data, &placement, &mut out)?;
-        std::io::Write::flush(&mut out).map_err(io)?;
+        // Created now: 0600 at most, so give it the input's mode.
+        let _ = file.set_permissions(meta.permissions());
     }
-    // Carry over the source mode; the temp file is created 0600 otherwise.
-    if let Ok(meta) = src.metadata() {
-        let _ = tmp.as_file().set_permissions(meta.permissions());
-    }
-    tmp.persist(dest).map_err(|e| Error::Io {
-        path: dest.to_path_buf(),
-        source: e.error.into(),
-    })?;
     Ok(())
 }
 

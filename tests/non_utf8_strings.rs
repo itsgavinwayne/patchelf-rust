@@ -182,10 +182,15 @@ fn non_utf8_names_are_read_shown_lossily_and_kept_through_edits() {
     let f = write("read", "remove", &data);
     let (code, _, err) = run(&["--remove-needed", "libpthread.so.0", f.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        formatelf::ops::needed_bytes(&parse(&f)).unwrap(),
-        vec![lib.clone(), b"ld-linux-x86-64.so.2".to_vec()]
-    );
+    // The fixture's own list minus that library, in its order (which zig's
+    // link order decides).
+    let kept: Vec<Vec<u8>> = names
+        .iter()
+        .filter(|n| n.as_slice() != b"libpthread.so.0")
+        .cloned()
+        .collect();
+    assert!(kept.contains(&lib));
+    assert_eq!(formatelf::ops::needed_bytes(&parse(&f)).unwrap(), kept);
     let f = write("read", "replace", &data);
     let (code, _, err) = run(&[
         "--replace-needed",
@@ -194,14 +199,17 @@ fn non_utf8_names_are_read_shown_lossily_and_kept_through_edits() {
         f.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        formatelf::ops::needed_bytes(&parse(&f)).unwrap(),
-        vec![
-            b"libq.so.9".to_vec(),
-            lib.clone(),
-            b"ld-linux-x86-64.so.2".to_vec()
-        ]
-    );
+    let replaced: Vec<Vec<u8>> = names
+        .iter()
+        .map(|n| {
+            if n.as_slice() == b"libpthread.so.0" {
+                b"libq.so.9".to_vec()
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    assert_eq!(formatelf::ops::needed_bytes(&parse(&f)).unwrap(), replaced);
     // The reference rewrites it as well.
     if let Some(reference) = fixtures::guard() {
         let g = copy("exe-dyn-le", "non-utf8-ref");

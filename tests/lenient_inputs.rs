@@ -342,7 +342,7 @@ fn refused_relayout_leaves_no_temp_file() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("bin");
-    std::fs::copy(sample("exe-dyn-le"), &file).unwrap();
+    fixtures::copy_to(&sample("exe-dyn-le"), &file);
     let mut data = std::fs::read(&file).unwrap();
     let img = parser::parse(&data).unwrap();
     let dynstr = img.shdrs[img.find_section(".dynstr").unwrap()].addr;

@@ -1,7 +1,8 @@
 //! The name the program goes by follows `argv[0]`: under the reference's
 //! name it is the drop-in (its name in the usage, its version line with
 //! ours in parentheses, its name before every message); under its own it is
-//! formatelf. The owner's rule for a fork that must pass for the original.
+//! patchelf-rust, our own name starting with `patchelf-` included. The owner's
+//! rule for a fork that must pass for the original.
 
 mod fixtures;
 
@@ -65,7 +66,7 @@ fn under_the_references_name_it_answers_as_patchelf() {
             (code, out.as_str(), err.as_str()),
             (
                 0,
-                format!("patchelf 0.19.3-compatible (formatelf {version})\n").as_str(),
+                format!("patchelf 0.19.3-compatible (patchelf-rust {version})\n").as_str(),
                 ""
             )
         );
@@ -94,36 +95,45 @@ fn under_the_references_name_it_answers_as_patchelf() {
             (code, out.as_str(), err.as_str()),
             (
                 0,
-                format!("patchelf 0.19.3-compatible (formatelf {version})\n").as_str(),
+                format!("patchelf 0.19.3-compatible (patchelf-rust {version})\n").as_str(),
                 ""
             )
         );
     }
 }
 
+/// Under our own name, which starts with `patchelf-` like a versioned install
+/// of the reference: the dash and a word behind it do not make it the
+/// reference's, a digit does.
 #[test]
-fn under_its_own_name_it_is_formatelf() {
+fn under_its_own_name_it_is_patchelf_rust() {
     let version = env!("CARGO_PKG_VERSION");
-    for name in ["formatelf", "formatelf-dev", "elftool"] {
+    for name in [
+        "patchelf-rust",
+        "patchelf-rust-0.1.0",
+        "patchelf-rust-dev",
+        "elftool",
+    ] {
         let mut scratch = Scratch::default();
         let prog = scratch.named(name);
         let (code, out, _) = run(&prog, &["--version"]);
         assert_eq!(
             (code, out.as_str()),
-            (0, format!("formatelf {version}\n").as_str())
+            (0, format!("patchelf-rust {version}\n").as_str()),
+            "{name}"
         );
         let (_, out, err) = run(&prog, &["--help"]);
         assert_eq!(out, "");
-        assert!(err.starts_with("syntax: formatelf\n"), "{name}: {err}");
+        assert!(err.starts_with("syntax: patchelf-rust\n"), "{name}: {err}");
         let (code, _, err) = run(&prog, &["--print-rpath", "/nonexistent/file"]);
         assert_eq!(code, 1);
         assert_eq!(
             err,
-            "formatelf: getting info about '/nonexistent/file': No such file or directory\n"
+            "patchelf-rust: getting info about '/nonexistent/file': No such file or directory\n"
         );
     }
     // The binary under test itself, however cargo named its path.
     let me = fixtures::ours().to_path_buf();
     let (_, out, _) = run(&me, &["--version"]);
-    assert!(out.starts_with("formatelf "), "{out}");
+    assert!(out.starts_with("patchelf-rust "), "{out}");
 }

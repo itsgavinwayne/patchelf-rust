@@ -412,7 +412,7 @@ fn warnings_and_rejections_match_the_reference() {
     assert!(!ok);
     assert_eq!(
         err,
-        "formatelf: --build-resolution-cache cannot be combined with --force-rpath\n"
+        "patchelf-rust: --build-resolution-cache cannot be combined with --force-rpath\n"
     );
     assert!(parse(&bin).find_section(".note.nixos.ldcache").is_none());
 }

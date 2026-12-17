@@ -375,7 +375,7 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     fn os(args: &[&str]) -> Vec<OsString> {
-        std::iter::once(OsString::from("formatelf"))
+        std::iter::once(OsString::from("patchelf-rust"))
             .chain(args.iter().map(OsString::from))
             .collect()
     }
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn at_file_indirection() {
-        let dir = std::env::temp_dir().join("formatelf_cli_test");
+        let dir = std::env::temp_dir().join("patchelf_rust_cli_test");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("rpath");
         std::fs::write(&f, "/from/file").unwrap();

@@ -18,9 +18,10 @@ fn run<S: Strategy>(cases: u32, s: S, f: impl Fn(S::Value) -> Result<(), TestCas
 /// Drive the full read path; a hostile input either fails to parse or survives
 /// verification and re-serialization without panicking.
 fn exercise(data: &[u8]) {
-    if let Ok(mut img) = formatelf::parser::parse(data) {
-        let _ = formatelf::verify::run(&img, data.len() as u64);
-        let _ = formatelf::layout::finalize(&mut img, data, None, false, false, &mut Vec::new());
+    if let Ok(mut img) = patchelf_rust::parser::parse(data) {
+        let _ = patchelf_rust::verify::run(&img, data.len() as u64);
+        let _ =
+            patchelf_rust::layout::finalize(&mut img, data, None, false, false, &mut Vec::new());
     }
 }
 
@@ -44,7 +45,7 @@ fn huge_section_count_is_rejected() {
     put16(&mut data, 60, 0); // e_shnum = 0 triggers the escape
     put64(&mut data, 64 + 32, u64::MAX); // section 0 sh_size = absurd count
 
-    assert!(formatelf::parser::parse(&data).is_err());
+    assert!(patchelf_rust::parser::parse(&data).is_err());
 }
 
 /// Regression: verify computed `PT_LOAD` memory ranges as `vaddr + memsz`, which
@@ -70,8 +71,8 @@ fn verify_does_not_overflow_on_huge_segment() {
     put64(&mut data, 64 + 16, u64::MAX - 0xff); // p_vaddr
     put64(&mut data, 64 + 40, 0x1000); // p_memsz -> vaddr + memsz overflows
 
-    let img = formatelf::parser::parse(&data).expect("header parses");
-    let _ = formatelf::verify::run(&img, data.len() as u64); // must return, not panic
+    let img = patchelf_rust::parser::parse(&data).expect("header parses");
+    let _ = patchelf_rust::verify::run(&img, data.len() as u64); // must return, not panic
 }
 
 #[test]

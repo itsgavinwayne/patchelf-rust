@@ -10,8 +10,8 @@
 mod fixtures;
 
 use fixtures::{assert_dynstr_synced, assert_runs, copy, ours, out, patch, sample, zig_available};
-use formatelf::ir::{pf, pt, shf, sht};
-use formatelf::parser;
+use patchelf_rust::ir::{pf, pt, shf, sht};
+use patchelf_rust::parser;
 use std::path::Path;
 
 /// The layout invariants bun's compile backend relies on (see module doc).

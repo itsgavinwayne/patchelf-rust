@@ -109,7 +109,7 @@ fn usage_is_on_stderr_and_lists_every_option() {
     assert_eq!(run(&["--help", "--version"]).stdout, b"");
     assert_eq!(
         String::from_utf8_lossy(&run(&["--version", "nonexistent"]).stdout),
-        "patchelf-rust 0.2.2\n"
+        "patchelf-rust 0.1.0\n"
     );
 }
 

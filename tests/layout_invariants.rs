@@ -23,8 +23,8 @@
 mod fixtures;
 
 use fixtures::{assert_runs, copy, copy_from, ours, patch, samples, zig_available};
-use formatelf::ir::{pf, pt, shf, sht};
-use formatelf::parser;
+use patchelf_rust::ir::{pf, pt, shf, sht};
+use patchelf_rust::parser;
 use std::path::Path;
 use std::process::Command;
 
@@ -32,13 +32,13 @@ fn long_rpath(n: usize) -> String {
     format!("/nix/store/{}-glibc/lib", "x".repeat(n))
 }
 
-fn read(file: &Path) -> formatelf::ir::ElfImage<'static> {
+fn read(file: &Path) -> patchelf_rust::ir::ElfImage<'static> {
     // Leak the buffer: the image borrows it, and the test only inspects.
     let data: &'static [u8] = Box::leak(std::fs::read(file).unwrap().into_boxed_slice());
     parser::parse(data).unwrap()
 }
 
-fn loads<'a>(img: &'a formatelf::ir::ElfImage<'_>) -> Vec<&'a formatelf::ir::Phdr> {
+fn loads<'a>(img: &'a patchelf_rust::ir::ElfImage<'_>) -> Vec<&'a patchelf_rust::ir::Phdr> {
     img.phdrs.iter().filter(|p| p.p_type == pt::LOAD).collect()
 }
 
@@ -196,7 +196,7 @@ fn executable_header_load_grows_in_place() {
         return;
     }
     let file = copy("exe-nopie-le", "invariants-header");
-    let page = formatelf::ir::page_size(read(&file).ehdr.machine);
+    let page = patchelf_rust::ir::page_size(read(&file).ehdr.machine);
     let original = loads(&read(&file))
         .into_iter()
         .min_by_key(|p| p.vaddr)
@@ -245,7 +245,7 @@ fn executable_header_load_grows_downwards_when_full() {
         return;
     }
     let file = copy("exe-nopie-le", "invariants-header-grow");
-    let page = formatelf::ir::page_size(read(&file).ehdr.machine);
+    let page = patchelf_rust::ir::page_size(read(&file).ehdr.machine);
     patch(&file, &["--set-rpath", &long_rpath(800)]);
     let before = loads(&read(&file))
         .into_iter()
@@ -322,8 +322,8 @@ fn every_fixture_relayout_is_consistent() {
         let img = parser::parse(&data).unwrap();
         // Static binaries and the relocatable object have nothing to relayout.
         if !img.has_dynamic()
-            || (img.ehdr.e_type != formatelf::ir::et::EXEC
-                && img.ehdr.e_type != formatelf::ir::et::DYN)
+            || (img.ehdr.e_type != patchelf_rust::ir::et::EXEC
+                && img.ehdr.e_type != patchelf_rust::ir::et::DYN)
         {
             continue;
         }
@@ -337,7 +337,7 @@ fn every_fixture_relayout_is_consistent() {
             src.display()
         );
         let img = read(&file);
-        formatelf::verify::run(&img, std::fs::metadata(&file).unwrap().len())
+        patchelf_rust::verify::run(&img, std::fs::metadata(&file).unwrap().len())
             .unwrap_or_else(|e| panic!("{}: {e}", src.display()));
         drop(img);
         assert_table_behind_elf_header(&file);
@@ -369,14 +369,14 @@ fn segments_follow_their_sections() {
     let strtab = img
         .dynamic
         .iter()
-        .find(|d| d.tag == formatelf::ir::dt::STRTAB)
+        .find(|d| d.tag == patchelf_rust::ir::dt::STRTAB)
         .unwrap()
         .val;
     assert_eq!(strtab, img.shdrs[dynstr].addr);
 }
 
 /// Byte offset of program header `idx` in an ELF64 little-endian file.
-fn phdr_at(img: &formatelf::ir::ElfImage<'_>, idx: usize) -> usize {
+fn phdr_at(img: &patchelf_rust::ir::ElfImage<'_>, idx: usize) -> usize {
     usize::try_from(img.ehdr.phoff).unwrap() + idx * usize::from(img.ehdr.phentsize)
 }
 
@@ -414,7 +414,7 @@ fn huge_load_alignment_is_ignored() {
         let mut data = std::fs::read(&file).unwrap();
         let img = parser::parse(&data).unwrap();
         let load = img.phdrs.iter().position(|p| p.p_type == pt::LOAD).unwrap();
-        let page = formatelf::ir::page_size(img.ehdr.machine);
+        let page = patchelf_rust::ir::page_size(img.ehdr.machine);
         let at = phdr_at(&img, load);
         drop(img);
         set_align(&mut data, at, bad);
@@ -506,7 +506,7 @@ fn old_copies_are_clobbered() {
         .find(|p| p.vaddr >= orig_vaddr && p.vaddr < orig_vaddr + orig_end)
         .map_or(shift + orig_end, |p| p.offset);
     // Every byte of it that nothing live covers must be zero.
-    let live = |img: &formatelf::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
+    let live = |img: &patchelf_rust::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
         let mut v: Vec<(u64, u64)> = img
             .shdrs
             .iter()

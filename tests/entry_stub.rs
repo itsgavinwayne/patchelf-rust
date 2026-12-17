@@ -4,8 +4,8 @@
 mod fixtures;
 
 use fixtures::{assert_dynstr_synced, assert_runs, copy, ours, out, zig_available};
-use formatelf::ir::{pf, pt};
-use formatelf::{parser, stub};
+use patchelf_rust::ir::{pf, pt};
+use patchelf_rust::{parser, stub};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

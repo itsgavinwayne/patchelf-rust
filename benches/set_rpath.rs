@@ -17,20 +17,25 @@ const IN_PLACE: &str = "/opt/custom/x";
 const GROW: &str = "/opt/some/much/longer/replacement/rpath/dir";
 
 /// Run a single op through the full parse -> apply -> serialize pipeline.
-fn run(data: &[u8], op: &formatelf::cli::Operation) {
-    let mods = formatelf::ops::Modifiers::default();
-    let mut image = formatelf::parser::parse(data).unwrap();
-    let mut report = formatelf::ops::Report::default();
-    formatelf::ops::apply(&mut image, op, &mods, &mut report).unwrap();
+fn run(data: &[u8], op: &patchelf_rust::cli::Operation) {
+    let mods = patchelf_rust::ops::Modifiers::default();
+    let mut image = patchelf_rust::parser::parse(data).unwrap();
+    let mut report = patchelf_rust::ops::Report::default();
+    patchelf_rust::ops::apply(&mut image, op, &mods, &mut report).unwrap();
     let mut out = Vec::new();
-    formatelf::layout::finalize(&mut image, data, None, false, false, &mut out).unwrap();
+    patchelf_rust::layout::finalize(&mut image, data, None, false, false, &mut out).unwrap();
     black_box(out);
 }
 
 #[divan::bench(args = [IN_PLACE, GROW])]
 fn set_rpath(bencher: divan::Bencher, rpath: &str) {
     let data = fixture_bytes();
-    bencher.bench_local(|| run(&data, &formatelf::cli::Operation::SetRpath(rpath.into())));
+    bencher.bench_local(|| {
+        run(
+            &data,
+            &patchelf_rust::cli::Operation::SetRpath(rpath.into()),
+        );
+    });
 }
 
 #[divan::bench]
@@ -39,7 +44,7 @@ fn add_needed(bencher: divan::Bencher) {
     bencher.bench_local(|| {
         run(
             &data,
-            &formatelf::cli::Operation::AddNeeded("libextra.so".into()),
+            &patchelf_rust::cli::Operation::AddNeeded("libextra.so".into()),
         );
     });
 }
@@ -50,7 +55,7 @@ fn set_soname(bencher: divan::Bencher) {
     bencher.bench_local(|| {
         run(
             &data,
-            &formatelf::cli::Operation::SetSoname("libfoo.so.1".into()),
+            &patchelf_rust::cli::Operation::SetSoname("libfoo.so.1".into()),
         );
     });
 }
@@ -61,7 +66,7 @@ fn set_interpreter(bencher: divan::Bencher) {
     bencher.bench_local(|| {
         run(
             &data,
-            &formatelf::cli::Operation::SetInterpreter("/lib/ld.so".into()),
+            &patchelf_rust::cli::Operation::SetInterpreter("/lib/ld.so".into()),
         );
     });
 }
@@ -70,7 +75,7 @@ fn set_interpreter(bencher: divan::Bencher) {
 #[divan::bench]
 fn parse_only(bencher: divan::Bencher) {
     let data = fixture_bytes();
-    bencher.bench_local(|| black_box(formatelf::parser::parse(&data).unwrap()));
+    bencher.bench_local(|| black_box(patchelf_rust::parser::parse(&data).unwrap()));
 }
 
 fn main() {

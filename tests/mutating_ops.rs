@@ -39,21 +39,21 @@ fn set_interpreter_grows_and_runs() {
 /// reference reads the result back.
 #[test]
 fn set_interpreter_shorter_rewrites_in_place() {
-    use formatelf::ir::pt;
+    use patchelf_rust::ir::pt;
     const PATH: &[u8] = b"/x/ld.so\0";
     let Some(reference) = guard() else { return };
     for (fixture, tag) in [("exe-dyn-le", "pie"), ("exe-nopie-le", "exec")] {
         let bin = copy(fixture, &format!("interp-short-{tag}"));
         let before = std::fs::read(&bin).unwrap();
-        let img = formatelf::parser::parse(&before).unwrap();
+        let img = patchelf_rust::parser::parse(&before).unwrap();
         let i = img.find_section(".interp").unwrap();
         let (off, size) = (img.shdrs[i].offset, img.shdrs[i].size);
         let off_at = usize::try_from(off).unwrap();
         let size_at = usize::try_from(size).unwrap();
-        let interp = formatelf::ir::cstr(&img.section_data[i], 0)
+        let interp = patchelf_rust::ir::cstr(&img.section_data[i], 0)
             .unwrap()
             .to_owned();
-        let shape = |img: &formatelf::ir::ElfImage<'_>| {
+        let shape = |img: &patchelf_rust::ir::ElfImage<'_>| {
             (
                 img.phdrs.len(),
                 img.phdrs.iter().filter(|p| p.p_type == pt::LOAD).count(),
@@ -80,7 +80,7 @@ fn set_interpreter_shorter_rewrites_in_place() {
         patch(&bin, &["--set-interpreter", "/x/ld.so"]);
         let after = std::fs::read(&bin).unwrap();
         assert_eq!(after.len(), before.len(), "{tag}: the file grew or shrank");
-        let img = formatelf::parser::parse(&after).unwrap();
+        let img = patchelf_rust::parser::parse(&after).unwrap();
         let i = img.find_section(".interp").unwrap();
         assert_eq!(
             (img.shdrs[i].offset, img.shdrs[i].size),
@@ -188,10 +188,10 @@ fn replace_needed_changes_entry() {
 
 /// Names in the `.gnu.version_r` records of `file`, in order.
 fn verneed_files(file: &Path) -> Vec<String> {
-    use formatelf::ir::sht;
+    use patchelf_rust::ir::sht;
     let buf = std::fs::read(file).unwrap();
-    let img = formatelf::parser::parse(&buf).unwrap();
-    let big = img.enc.endian == formatelf::ir::Endian::Big;
+    let img = patchelf_rust::parser::parse(&buf).unwrap();
+    let big = img.enc.endian == patchelf_rust::ir::Endian::Big;
     let u32_at = |b: &[u8], o: usize| {
         let a = b[o..o + 4].try_into().unwrap();
         if big {
@@ -209,7 +209,7 @@ fn verneed_files(file: &Path) -> Vec<String> {
     let mut off = 0;
     while let Some(rec) = data.get(off..off + 16) {
         names.push(
-            formatelf::ir::cstr(dynstr, u64::from(u32_at(rec, 4)))
+            patchelf_rust::ir::cstr(dynstr, u64::from(u32_at(rec, 4)))
                 .unwrap()
                 .to_owned(),
         );
@@ -226,11 +226,11 @@ fn verneed_files(file: &Path) -> Vec<String> {
 /// absent (the `x86_64` fixtures do not run on other hosts).
 fn assert_runs_with_libdir(file: &Path, dir: &Path) {
     let buf = std::fs::read(file).unwrap();
-    let img = formatelf::parser::parse(&buf).unwrap();
+    let img = patchelf_rust::parser::parse(&buf).unwrap();
     if let Some(seg) = img
         .phdrs
         .iter()
-        .find(|p| p.p_type == formatelf::ir::pt::INTERP)
+        .find(|p| p.p_type == patchelf_rust::ir::pt::INTERP)
     {
         let interp = String::from_utf8_lossy(
             &buf[usize::try_from(seg.offset).unwrap()
@@ -267,27 +267,27 @@ fn replace_needed_with_a_suffix_reuses_the_string() {
     let Some(reference) = guard() else { return };
     let src = sample("exe-ver-le");
     let before = std::fs::read(&src).unwrap();
-    let img = formatelf::parser::parse(&before).unwrap();
+    let img = patchelf_rust::parser::parse(&before).unwrap();
     let old = img.dynstr().unwrap().to_vec();
     let old_off = img
         .dynamic
         .iter()
-        .find(|d| d.tag == formatelf::ir::dt::NEEDED)
+        .find(|d| d.tag == patchelf_rust::ir::dt::NEEDED)
         .unwrap()
         .val;
-    assert_eq!(formatelf::ir::cstr(&old, old_off), Some("libver.so.1"));
+    assert_eq!(patchelf_rust::ir::cstr(&old, old_off), Some("libver.so.1"));
     drop(img);
 
     let bin = copy("exe-ver-le", "replace-suffix");
     patch(&bin, &["--replace-needed", "libver.so.1", "ver.so.1"]);
     let after = std::fs::read(&bin).unwrap();
     assert_eq!(after.len(), before.len(), "file grew");
-    let img = formatelf::parser::parse(&after).unwrap();
+    let img = patchelf_rust::parser::parse(&after).unwrap();
     assert_eq!(img.dynstr().unwrap(), old, ".dynstr changed");
     let needed: Vec<u64> = img
         .dynamic
         .iter()
-        .filter(|d| d.tag == formatelf::ir::dt::NEEDED)
+        .filter(|d| d.tag == patchelf_rust::ir::dt::NEEDED)
         .map(|d| d.val)
         .collect();
     assert_eq!(needed[0], old_off + 3, "not pointed into the old string");
@@ -434,17 +434,17 @@ fn force_rpath_uses_dt_rpath_tag() {
         "/forced/path/longlonglong"
     );
     let img_buf = std::fs::read(&bin).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     assert!(
         img.dynamic
             .iter()
-            .any(|d| d.tag == formatelf::ir::dt::RPATH),
+            .any(|d| d.tag == patchelf_rust::ir::dt::RPATH),
         "expected DT_RPATH after --force-rpath"
     );
     assert!(
         !img.dynamic
             .iter()
-            .any(|d| d.tag == formatelf::ir::dt::RUNPATH),
+            .any(|d| d.tag == patchelf_rust::ir::dt::RUNPATH),
         "DT_RUNPATH should have been converted"
     );
     assert_runs(&bin);
@@ -487,18 +487,18 @@ fn no_default_lib_sets_flag() {
     let bin = copy("exe-dyn-le", "nodeflib");
     patch(&bin, &["--no-default-lib"]);
     let img_buf = std::fs::read(&bin).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     let flags1 = img
         .dynamic
         .iter()
-        .find(|d| d.tag == formatelf::ir::dt::FLAGS_1)
+        .find(|d| d.tag == patchelf_rust::ir::dt::FLAGS_1)
         .expect("DT_FLAGS_1 present");
-    assert_ne!(flags1.val & formatelf::ir::df1::NODEFLIB, 0);
+    assert_ne!(flags1.val & patchelf_rust::ir::df1::NODEFLIB, 0);
 }
 
 #[test]
 fn add_debug_tag_inserts_exactly_one() {
-    use formatelf::ir::dt;
+    use patchelf_rust::ir::dt;
     if !fixtures::zig_available() {
         eprintln!("skipping: zig not on PATH");
         return;
@@ -506,15 +506,15 @@ fn add_debug_tag_inserts_exactly_one() {
     // The fixture already has a DT_DEBUG; strip it, then applying the op twice
     // must leave exactly one.
     let orig = std::fs::read(sample("exe-dyn-le")).unwrap();
-    let mut img = formatelf::parser::parse(&orig).unwrap();
+    let mut img = patchelf_rust::parser::parse(&orig).unwrap();
     img.dynamic.retain(|d| d.tag != dt::DEBUG);
 
-    let mut report = formatelf::ops::Report { lines: vec![] };
+    let mut report = patchelf_rust::ops::Report { lines: vec![] };
     for _ in 0..2 {
-        formatelf::ops::apply(
+        patchelf_rust::ops::apply(
             &mut img,
-            &formatelf::cli::Operation::AddDebugTag,
-            &formatelf::ops::Modifiers::default(),
+            &patchelf_rust::cli::Operation::AddDebugTag,
+            &patchelf_rust::ops::Modifiers::default(),
             &mut report,
         )
         .unwrap();
@@ -570,9 +570,9 @@ fn clear_symbol_version_matches_reference() {
 
     // The .gnu.version arrays must match byte-for-byte.
     let a_buf = std::fs::read(&bin_ours).unwrap();
-    let a = formatelf::parser::parse(&a_buf).unwrap();
+    let a = patchelf_rust::parser::parse(&a_buf).unwrap();
     let b_buf = std::fs::read(&bin_ref).unwrap();
-    let b = formatelf::parser::parse(&b_buf).unwrap();
+    let b = patchelf_rust::parser::parse(&b_buf).unwrap();
     let ai = a.find_section(".gnu.version").unwrap();
     let bi = b.find_section(".gnu.version").unwrap();
     assert_eq!(a.section_data[ai], b.section_data[bi]);
@@ -594,10 +594,10 @@ fn print_needed_works_without_section_headers() {
     std::fs::write(&bin, &data).unwrap();
 
     let img_buf = std::fs::read(&bin).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     assert!(img.shdrs.is_empty(), "section headers should be gone");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_formatelf"))
+    let out = Command::new(env!("CARGO_BIN_EXE_patchelf-rust"))
         .args(["--print-needed"])
         .arg(&bin)
         .output()
@@ -629,7 +629,7 @@ fn print_interpreter_works_without_section_headers() {
     let bin = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-shdr-exe");
     std::fs::write(&bin, &data).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_formatelf"))
+    let out = Command::new(env!("CARGO_BIN_EXE_patchelf-rust"))
         .args(["--print-interpreter"])
         .arg(&bin)
         .output()
@@ -650,31 +650,31 @@ fn print_interpreter_works_without_section_headers() {
 /// it just has no `PT_PHDR` entry to re-point.
 #[test]
 fn relayout_without_pt_phdr() {
-    use formatelf::ir::pt;
+    use patchelf_rust::ir::pt;
     if !fixtures::zig_available() {
         return;
     }
     let data = std::fs::read(sample("exe-dyn-le")).unwrap();
-    let mut img = formatelf::parser::parse(&data).unwrap();
+    let mut img = patchelf_rust::parser::parse(&data).unwrap();
     img.phdrs.retain(|p| p.p_type != pt::PHDR);
 
     let rpath = "/a/deliberately/long/rpath/that/forces/a/full/relayout";
-    let mods = formatelf::ops::Modifiers::default();
-    let mut report = formatelf::ops::Report::default();
-    formatelf::ops::apply(
+    let mods = patchelf_rust::ops::Modifiers::default();
+    let mut report = patchelf_rust::ops::Report::default();
+    patchelf_rust::ops::apply(
         &mut img,
-        &formatelf::cli::Operation::SetRpath(rpath.into()),
+        &patchelf_rust::cli::Operation::SetRpath(rpath.into()),
         &mods,
         &mut report,
     )
     .unwrap();
     let mut out = Vec::new();
-    formatelf::layout::finalize(&mut img, &data, None, false, false, &mut out).unwrap();
+    patchelf_rust::layout::finalize(&mut img, &data, None, false, false, &mut out).unwrap();
 
-    let re = formatelf::parser::parse(&out).unwrap();
+    let re = patchelf_rust::parser::parse(&out).unwrap();
     assert!(re.phdrs.iter().all(|p| p.p_type != pt::PHDR));
     assert!(re.phdrs.iter().any(|p| p.p_type == pt::LOAD));
-    assert_eq!(formatelf::rpath::read(&re).unwrap(), rpath);
+    assert_eq!(patchelf_rust::rpath::read(&re).unwrap(), rpath);
 }
 
 #[test]
@@ -684,10 +684,10 @@ fn repeated_patching_reuses_the_appended_region() {
 
     let load_count = |p: &Path| {
         let img_buf = std::fs::read(p).unwrap();
-        let img = formatelf::parser::parse(&img_buf).unwrap();
+        let img = patchelf_rust::parser::parse(&img_buf).unwrap();
         img.phdrs
             .iter()
-            .filter(|h| h.p_type == formatelf::ir::pt::LOAD)
+            .filter(|h| h.p_type == patchelf_rust::ir::pt::LOAD)
             .count()
     };
 
@@ -734,7 +734,7 @@ fn gnu_lookup(dynsym: &[u8], dynstr: &[u8], gnu_hash: &[u8], name: &str) -> Opti
         let word = u32_at(chain_off + (i - symndx) * 4);
         if word | 1 == h | 1 {
             let st_name = u32::from_le_bytes(dynsym[i * 24..i * 24 + 4].try_into().unwrap());
-            if formatelf::ir::cstr(dynstr, u64::from(st_name)) == Some(name) {
+            if patchelf_rust::ir::cstr(dynstr, u64::from(st_name)) == Some(name) {
                 return Some(i);
             }
         }
@@ -763,7 +763,7 @@ fn sysv_lookup(dynsym: &[u8], dynstr: &[u8], hash: &[u8], name: &str) -> Option<
     let mut i = u32_at(8 + (h as usize % nbucket) * 4) as usize;
     while i != 0 {
         let st_name = u32::from_le_bytes(dynsym[i * 24..i * 24 + 4].try_into().unwrap());
-        if formatelf::ir::cstr(dynstr, u64::from(st_name)) == Some(name) {
+        if patchelf_rust::ir::cstr(dynstr, u64::from(st_name)) == Some(name) {
             return Some(i);
         }
         i = u32_at(8 + nbucket * 4 + (i - first) * 4) as usize;
@@ -785,7 +785,7 @@ fn first_difference<T: PartialEq + std::fmt::Debug>(a: &[T], b: &[T], what: &str
 /// Name and record of every dynamic symbol of `img`, with `st_shndx` replaced
 /// by the name of the section it points to ("UNDEF" for `SHN_UNDEF`), so two
 /// outputs that number their sections differently still compare equal.
-fn dynsym_records(img: &formatelf::ir::ElfImage<'_>) -> Vec<(String, Vec<u8>, String)> {
+fn dynsym_records(img: &patchelf_rust::ir::ElfImage<'_>) -> Vec<(String, Vec<u8>, String)> {
     let i = img.find_section(".dynsym").unwrap();
     let dynstr = img.dynstr().unwrap();
     img.section_data[i]
@@ -802,7 +802,7 @@ fn dynsym_records(img: &formatelf::ir::ElfImage<'_>) -> Vec<(String, Vec<u8>, St
                 n => img.section_name(n).unwrap_or("?").to_string(),
             };
             (
-                formatelf::ir::cstr(dynstr, u64::from(st_name))
+                patchelf_rust::ir::cstr(dynstr, u64::from(st_name))
                     .unwrap()
                     .to_owned(),
                 masked,
@@ -825,14 +825,14 @@ fn rename_dynamic_symbols_matches_reference() {
 
     // First dynamic symbol with a plain name, found via our own parser.
     let img_buf = std::fs::read(&src).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     let dynsym = img.find_section(".dynsym").unwrap();
     let dynstr = img.find_section(".dynstr").unwrap();
     let name = (0..img.section_data[dynsym].len() / 24)
         .filter_map(|i| {
             let b = &img.section_data[dynsym][i * 24..];
             let st_name = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            formatelf::ir::cstr(&img.section_data[dynstr], u64::from(st_name))
+            patchelf_rust::ir::cstr(&img.section_data[dynstr], u64::from(st_name))
         })
         .find(|n| n.bytes().next().is_some_and(|c| c.is_ascii_alphabetic()))
         .unwrap()
@@ -854,9 +854,9 @@ fn rename_dynamic_symbols_matches_reference() {
     );
 
     let a_buf = std::fs::read(&ours).unwrap();
-    let a = formatelf::parser::parse(&a_buf).unwrap();
+    let a = patchelf_rust::parser::parse(&a_buf).unwrap();
     let b_buf = std::fs::read(&theirs).unwrap();
-    let b = formatelf::parser::parse(&b_buf).unwrap();
+    let b = patchelf_rust::parser::parse(&b_buf).unwrap();
     for sec in [".gnu.hash", ".hash", ".gnu.version", ".dynstr"] {
         let (i, j) = (a.find_section(sec).unwrap(), b.find_section(sec).unwrap());
         assert_eq!(
@@ -907,7 +907,7 @@ fn rename_symbols_on_an_empty_gnu_hash_keeps_it_empty() {
     let Some(reference) = guard() else { return };
     // Give exe-dyn-le the degenerate table: one bucket, one bloom word, no chain.
     let mut data = std::fs::read(sample("exe-dyn-le")).unwrap();
-    let img = formatelf::parser::parse(&data).unwrap();
+    let img = patchelf_rust::parser::parse(&data).unwrap();
     let gh = img.find_section(".gnu.hash").unwrap();
     let shoff = usize::try_from(img.ehdr.shoff).unwrap();
     let shentsize = img.ehdr.shentsize as usize;
@@ -922,7 +922,7 @@ fn rename_symbols_on_an_empty_gnu_hash_keeps_it_empty() {
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("empty");
     std::fs::write(&src, &data).unwrap();
-    let img = formatelf::parser::parse(&data).unwrap();
+    let img = patchelf_rust::parser::parse(&data).unwrap();
     assert_eq!(img.section_data[gh].len(), 28);
 
     let names: Vec<String> = dynsym_records(&img)
@@ -950,9 +950,9 @@ fn rename_symbols_on_an_empty_gnu_hash_keeps_it_empty() {
     );
 
     let a_buf = std::fs::read(&ours).unwrap();
-    let a = formatelf::parser::parse(&a_buf).unwrap();
+    let a = patchelf_rust::parser::parse(&a_buf).unwrap();
     let b_buf = std::fs::read(&theirs).unwrap();
-    let b = formatelf::parser::parse(&b_buf).unwrap();
+    let b = patchelf_rust::parser::parse(&b_buf).unwrap();
     let gh_a = a.find_section(".gnu.hash").unwrap();
     assert_eq!(
         &a.section_data[gh_a][..16],
@@ -1006,9 +1006,9 @@ fn build_resolution_cache_matches_reference() {
     );
 
     let a_buf = std::fs::read(&ours).unwrap();
-    let a = formatelf::parser::parse(&a_buf).unwrap();
+    let a = patchelf_rust::parser::parse(&a_buf).unwrap();
     let b_buf = std::fs::read(&theirs).unwrap();
-    let b = formatelf::parser::parse(&b_buf).unwrap();
+    let b = patchelf_rust::parser::parse(&b_buf).unwrap();
     let ai = a.find_section(".note.nixos.ldcache").expect("note written");
     let bi = b.find_section(".note.nixos.ldcache").unwrap();
     assert_eq!(
@@ -1020,7 +1020,7 @@ fn build_resolution_cache_matches_reference() {
     assert!(
         a.phdrs
             .iter()
-            .any(|p| p.p_type == formatelf::ir::pt::NOTE && p.vaddr == a.shdrs[ai].addr)
+            .any(|p| p.p_type == patchelf_rust::ir::pt::NOTE && p.vaddr == a.shdrs[ai].addr)
     );
 }
 
@@ -1029,11 +1029,11 @@ fn no_clobber_appends_a_fresh_region() {
     let Some(_reference) = guard() else { return };
     let bin = copy("exe-dyn-le", "noclobber");
     let loads = |p: &Path| {
-        formatelf::parser::parse(&std::fs::read(p).unwrap())
+        patchelf_rust::parser::parse(&std::fs::read(p).unwrap())
             .unwrap()
             .phdrs
             .iter()
-            .filter(|h| h.p_type == formatelf::ir::pt::LOAD)
+            .filter(|h| h.p_type == patchelf_rust::ir::pt::LOAD)
             .count()
     };
 
@@ -1058,30 +1058,30 @@ fn no_clobber_appends_a_fresh_region() {
 
 #[test]
 fn adds_gnu_stack_segment_when_absent() {
-    use formatelf::ir::{pf, pt};
+    use patchelf_rust::ir::{pf, pt};
     if !fixtures::zig_available() {
         return;
     }
     let orig = std::fs::read(sample("exe-dyn-le")).unwrap();
-    let mut img = formatelf::parser::parse(&orig).unwrap();
+    let mut img = patchelf_rust::parser::parse(&orig).unwrap();
     // Drop every slot the op could otherwise reuse, forcing a fresh phdr.
     img.phdrs
         .retain(|p| p.p_type != pt::GNU_STACK && p.p_type != pt::NULL);
     let before = img.phdrs.len();
 
-    let mut report = formatelf::ops::Report { lines: vec![] };
-    formatelf::ops::apply(
+    let mut report = patchelf_rust::ops::Report { lines: vec![] };
+    patchelf_rust::ops::apply(
         &mut img,
-        &formatelf::cli::Operation::SetExecstack,
-        &formatelf::ops::Modifiers::default(),
+        &patchelf_rust::cli::Operation::SetExecstack,
+        &patchelf_rust::ops::Modifiers::default(),
         &mut report,
     )
     .unwrap();
     assert_eq!(img.phdrs.len(), before + 1, "a new phdr should be appended");
 
     let mut bytes = Vec::new();
-    formatelf::layout::finalize(&mut img, &orig, None, false, false, &mut bytes).unwrap();
-    let out = formatelf::parser::parse(&bytes).unwrap();
+    patchelf_rust::layout::finalize(&mut img, &orig, None, false, false, &mut bytes).unwrap();
+    let out = patchelf_rust::parser::parse(&bytes).unwrap();
     let gs = out
         .phdrs
         .iter()
@@ -1095,7 +1095,7 @@ fn adds_gnu_stack_segment_when_absent() {
 
 fn ldcache_note(p: &Path) -> Vec<u8> {
     let img_buf = std::fs::read(p).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     let i = img
         .find_section(".note.nixos.ldcache")
         .expect("ld-cache note written");
@@ -1162,7 +1162,7 @@ fn build_resolution_cache_joins_multiple_dirs() {
 
 #[test]
 fn build_resolution_cache_refreshes_in_place() {
-    use formatelf::ir::pt;
+    use patchelf_rust::ir::pt;
     let Some(reference) = guard() else { return };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ldcache-refresh-dir");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1180,7 +1180,7 @@ fn build_resolution_cache_refreshes_in_place() {
     patch(&bin, &["--build-resolution-cache"]);
 
     let img_buf = std::fs::read(&bin).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     let notes: Vec<usize> = (0..img.shdrs.len())
         .filter(|&i| img.section_name(i) == Some(".note.nixos.ldcache"))
         .collect();
@@ -1198,9 +1198,9 @@ fn build_resolution_cache_refreshes_in_place() {
 /// must satisfy `value == rld_map_addr - slot_offset - dynamic_addr` in the
 /// emitted binary regardless of how .dynamic was rewritten.
 fn assert_rld_map_rel_valid(bin: &Path) {
-    use formatelf::ir::{Class, dt, sht};
+    use patchelf_rust::ir::{Class, dt, sht};
     let img_buf = std::fs::read(bin).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     let sec_addr = |i: usize| img.shdrs[i].addr;
     let dyn_addr = sec_addr(
         img.shdrs
@@ -1227,7 +1227,7 @@ fn assert_rld_map_rel_valid(bin: &Path) {
 /// `PT_MIPS_ABIFLAGS` anchored to .MIPS.abiflags.
 #[test]
 fn mips_relayout_fixes_arch_specific_fields() {
-    use formatelf::ir::pt;
+    use patchelf_rust::ir::pt;
     if !fixtures::zig_available() {
         return;
     }
@@ -1238,7 +1238,7 @@ fn mips_relayout_fixes_arch_specific_fields() {
     assert_rld_map_rel_valid(&bin);
 
     let img_buf = std::fs::read(&bin).unwrap();
-    let img = formatelf::parser::parse(&img_buf).unwrap();
+    let img = patchelf_rust::parser::parse(&img_buf).unwrap();
     let af = img.find_section(".MIPS.abiflags").unwrap();
     let seg = img
         .phdrs

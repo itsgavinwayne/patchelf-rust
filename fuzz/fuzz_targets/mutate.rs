@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use arbitrary::Unstructured;
-use formatelf::cli::Operation;
-use formatelf::ops::{Modifiers, Report};
 use libfuzzer_sys::fuzz_target;
+use patchelf_rust::cli::Operation;
+use patchelf_rust::ops::{Modifiers, Report};
 
 /// Drop the section-header table (zeroing e_shoff/e_shnum/e_shstrndx) so the
 /// parser must recover .dynstr/.interp from segments, exercising the
@@ -78,7 +78,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut u = Unstructured::new(data);
     let Ok(base) = u.choose(bases) else { return };
-    let Ok(mut img) = formatelf::parser::parse(base) else {
+    let Ok(mut img) = patchelf_rust::parser::parse(base) else {
         return;
     };
 
@@ -90,19 +90,19 @@ fuzz_target!(|data: &[u8]| {
     let mut report = Report { lines: Vec::new() };
     for _ in 0..8 {
         let Ok(op) = arb_op(&mut u) else { break };
-        let _ = formatelf::ops::apply(&mut img, &op, &mods, &mut report);
+        let _ = patchelf_rust::ops::apply(&mut img, &op, &mods, &mut report);
     }
 
     // Symbol renaming takes a map directly, bypassing the CLI's file read.
     if let Ok(pairs) = u.arbitrary::<Vec<(String, String)>>() {
         let map: BTreeMap<_, _> = pairs.into_iter().collect();
-        let _ = formatelf::symbols::rename_dynamic_symbols(&mut img, &map);
+        let _ = patchelf_rust::symbols::rename_dynamic_symbols(&mut img, &map);
     }
 
     let mut bytes = Vec::new();
-    if formatelf::layout::finalize(&mut img, base, None, false, false, &mut bytes).is_ok() {
+    if patchelf_rust::layout::finalize(&mut img, base, None, false, false, &mut bytes).is_ok() {
         // Whatever we emit must round-trip and hold our invariants.
-        let out = formatelf::parser::parse(&bytes).expect("our output must re-parse");
-        let _ = formatelf::verify::run(&out, bytes.len() as u64);
+        let out = patchelf_rust::parser::parse(&bytes).expect("our output must re-parse");
+        let _ = patchelf_rust::verify::run(&out, bytes.len() as u64);
     }
 });

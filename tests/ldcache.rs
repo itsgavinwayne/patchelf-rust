@@ -6,11 +6,11 @@
 mod fixtures;
 
 use fixtures::{assert_runs, copy, ours, patch, sample};
-use formatelf::ir::{ElfImage, pt};
+use patchelf_rust::ir::{ElfImage, pt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Run our formatelf with `args` and return (success, stderr).
+/// Run our patchelf-rust with `args` and return (success, stderr).
 fn try_patch(args: &[&str]) -> (bool, String) {
     let o = Command::new(ours()).args(args).output().unwrap();
     (
@@ -22,7 +22,7 @@ fn try_patch(args: &[&str]) -> (bool, String) {
 fn parse(p: &Path) -> ElfImage<'static> {
     // The buffer is leaked so the borrowed image can be returned; test-sized.
     let buf: &'static [u8] = Box::leak(std::fs::read(p).unwrap().into_boxed_slice());
-    formatelf::parser::parse(buf).unwrap()
+    patchelf_rust::parser::parse(buf).unwrap()
 }
 
 fn note(img: &ElfImage<'_>) -> usize {
@@ -45,10 +45,10 @@ fn shape(p: &Path) -> (usize, usize, usize) {
 
 /// The note the rules would write for `img` now.
 fn expected_note(img: &ElfImage<'_>) -> Vec<u8> {
-    let needed = formatelf::ops::needed_bytes(img).unwrap();
-    let rpath = formatelf::rpath::read_bytes(img).unwrap();
-    formatelf::ldcache::note_bytes(
-        &formatelf::ldcache::resolve(&needed, &rpath),
+    let needed = patchelf_rust::ops::needed_bytes(img).unwrap();
+    let rpath = patchelf_rust::rpath::read_bytes(img).unwrap();
+    patchelf_rust::ldcache::note_bytes(
+        &patchelf_rust::ldcache::resolve(&needed, &rpath),
         img.enc.endian,
     )
     .unwrap()
@@ -66,13 +66,13 @@ fn libdir(name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let src = sample("exe-dyn-le");
     let img = parse(&src);
-    for lib in formatelf::ops::needed(&img).unwrap() {
+    for lib in patchelf_rust::ops::needed(&img).unwrap() {
         std::fs::copy(&src, dir.join(lib)).unwrap();
     }
     dir
 }
 
-/// A copy of the dynamic fixture with `rpath` and a cache note our formatelf
+/// A copy of the dynamic fixture with `rpath` and a cache note our patchelf-rust
 /// wrote for it; the note is the file's last section, covered by a `PT_NOTE`.
 fn cached(tag: &str, rpath: &str) -> PathBuf {
     let bin = copy("exe-dyn-le", tag);
@@ -222,7 +222,7 @@ fn corrupt_note(p: &Path) {
 /// Add a foreign note section to `img` the way `objcopy --add-section` does:
 /// `SHT_NOTE`, not allocated, at the end of the section list.
 fn add_foreign_note(img: &mut ElfImage<'_>, bytes: &[u8]) {
-    use formatelf::ir::{Shdr, sht};
+    use patchelf_rust::ir::{Shdr, sht};
     let shstr = img.ehdr.shstrndx as usize;
     let name = u32::try_from(img.section_data[shstr].len()).unwrap();
     img.section_data[shstr]
@@ -246,8 +246,8 @@ fn add_foreign_note(img: &mut ElfImage<'_>, bytes: &[u8]) {
 
 #[test]
 fn a_mismatching_note_is_refused_and_a_matching_one_left_alone() {
-    use formatelf::cli::Operation;
-    use formatelf::ops::{Modifiers, Report};
+    use patchelf_rust::cli::Operation;
+    use patchelf_rust::ops::{Modifiers, Report};
     if !fixtures::zig_available() {
         return;
     }
@@ -275,7 +275,7 @@ fn a_mismatching_note_is_refused_and_a_matching_one_left_alone() {
     // path gone and a note a tool put back, the answer is the same error.
     let mut img = parse(&cached("ldcache-stale-norpath", rpath));
     let mut report = Report::default();
-    formatelf::ops::apply(
+    patchelf_rust::ops::apply(
         &mut img,
         &Operation::RemoveRpath,
         &Modifiers::default(),
@@ -284,7 +284,7 @@ fn a_mismatching_note_is_refused_and_a_matching_one_left_alone() {
     .unwrap();
     assert!(img.find_section(".note.nixos.ldcache").is_none());
     add_foreign_note(&mut img, b"stale");
-    let err = formatelf::ops::apply(
+    let err = patchelf_rust::ops::apply(
         &mut img,
         &Operation::BuildResolutionCache,
         &Modifiers::default(),
@@ -297,7 +297,7 @@ fn a_mismatching_note_is_refused_and_a_matching_one_left_alone() {
     // And a foreign note carrying exactly what would be written is fine.
     let mut img = parse(&cached("ldcache-stale-foreign-ok", rpath));
     let mut report = Report::default();
-    formatelf::ops::apply(
+    patchelf_rust::ops::apply(
         &mut img,
         &Operation::RemoveRpath,
         &Modifiers::default(),
@@ -305,7 +305,7 @@ fn a_mismatching_note_is_refused_and_a_matching_one_left_alone() {
     )
     .unwrap();
     let fresh = expected_note(&parse(&cached("ldcache-stale-foreign-src", rpath)));
-    formatelf::ops::apply(
+    patchelf_rust::ops::apply(
         &mut img,
         &Operation::SetRpath(rpath.to_owned()),
         &Modifiers::default(),
@@ -313,7 +313,7 @@ fn a_mismatching_note_is_refused_and_a_matching_one_left_alone() {
     )
     .unwrap();
     add_foreign_note(&mut img, &fresh);
-    formatelf::ops::apply(
+    patchelf_rust::ops::apply(
         &mut img,
         &Operation::BuildResolutionCache,
         &Modifiers::default(),
@@ -324,7 +324,7 @@ fn a_mismatching_note_is_refused_and_a_matching_one_left_alone() {
     assert_eq!(img.section_data[i].as_ref(), fresh, "untouched");
 
     // --force-rpath is also refused through the library API.
-    let err = formatelf::ops::apply(
+    let err = patchelf_rust::ops::apply(
         &mut img,
         &Operation::BuildResolutionCache,
         &Modifiers {
@@ -366,7 +366,7 @@ fn warnings_and_rejections_match_the_reference() {
     // No needed entries at all, with a run path.
     let bin = copy("exe-dyn-le", "ldcache-warn-noneeded");
     patch(&bin, &["--set-rpath", dir.to_str().unwrap()]);
-    let libs = formatelf::ops::needed(&parse(&bin)).unwrap();
+    let libs = patchelf_rust::ops::needed(&parse(&bin)).unwrap();
     assert!(libs.len() > 1);
     for lib in libs {
         patch(&bin, &["--remove-needed", &lib]);
@@ -469,9 +469,9 @@ fn a_dedicated_load_for_the_note_goes_with_it() {
     for (i, s) in img.shdrs.iter().enumerate() {
         if matches!(
             s.sh_type,
-            formatelf::ir::sht::DYNSYM
-                | formatelf::ir::sht::DYNAMIC
-                | formatelf::ir::sht::GNU_VERNEED
+            patchelf_rust::ir::sht::DYNSYM
+                | patchelf_rust::ir::sht::DYNAMIC
+                | patchelf_rust::ir::sht::GNU_VERNEED
         ) {
             assert!((s.link as usize) < n, "section {i}: sh_link out of range");
         }
@@ -487,8 +487,8 @@ fn a_dedicated_load_for_the_note_goes_with_it() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_cache_requested_before_the_edits_describes_the_result() {
-    use formatelf::cli::Operation;
-    use formatelf::ir::pt;
+    use patchelf_rust::cli::Operation;
+    use patchelf_rust::ir::pt;
     if !fixtures::zig_available() {
         return;
     }
@@ -592,9 +592,9 @@ fn a_cache_requested_before_the_edits_describes_the_result() {
         patch(&b, &["--set-rpath", rpath]);
         b
     });
-    let mut report = formatelf::ops::Report::default();
-    let mods = formatelf::ops::Modifiers::default();
-    formatelf::ops::apply(
+    let mut report = patchelf_rust::ops::Report::default();
+    let mods = patchelf_rust::ops::Modifiers::default();
+    patchelf_rust::ops::apply(
         &mut img,
         &Operation::BuildResolutionCache,
         &mods,
@@ -608,7 +608,7 @@ fn a_cache_requested_before_the_edits_describes_the_result() {
             .any(|p| p.p_type == pt::NOTE && p.filesz == 0),
         "the placeholder"
     );
-    formatelf::ops::apply(
+    patchelf_rust::ops::apply(
         &mut img,
         &Operation::SetRpath("/elsewhere".into()),
         &mods,
@@ -632,7 +632,7 @@ fn a_cache_requested_before_the_edits_describes_the_result() {
         patch(&b, &["--set-rpath", rpath]);
         b
     });
-    formatelf::ops::apply_all(
+    patchelf_rust::ops::apply_all(
         &mut img,
         &[
             Operation::BuildResolutionCache,

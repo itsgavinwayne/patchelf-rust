@@ -4,7 +4,7 @@
 mod fixtures;
 
 use fixtures::{assert_runs, copy, ours, out, patch, zig_available};
-use formatelf::parser;
+use patchelf_rust::parser;
 use std::fs;
 use std::path::Path;
 
@@ -123,6 +123,6 @@ fn read_loads(file: &Path) -> usize {
         .unwrap()
         .phdrs
         .iter()
-        .filter(|p| p.p_type == formatelf::ir::pt::LOAD)
+        .filter(|p| p.p_type == patchelf_rust::ir::pt::LOAD)
         .count()
 }

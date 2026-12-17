@@ -16,11 +16,11 @@ fn assert_unpatchable(var: &str, section_less: bool) {
         return;
     };
     let bytes = std::fs::read(&path).unwrap();
-    let img = formatelf::parser::parse(&bytes).expect("parse");
+    let img = patchelf_rust::parser::parse(&bytes).expect("parse");
     if section_less {
         assert!(img.shdrs.is_empty(), "expected no section headers");
     }
-    formatelf::verify::run(&img, bytes.len() as u64).expect("verify");
+    patchelf_rust::verify::run(&img, bytes.len() as u64).expect("verify");
 
     let st = Command::new(ours())
         .args(["--set-rpath", "/opt/x"])

@@ -83,8 +83,8 @@ fn assert_idempotent(bin: &Path, args: &[&str]) -> Result<(), TestCaseError> {
 /// at the relocated `.dynstr` (the classic patchelf relayout bug).
 fn assert_sound(bin: &Path) -> Result<(), TestCaseError> {
     let bytes = std::fs::read(bin).unwrap();
-    let img = formatelf::parser::parse(&bytes).expect("mutated output must re-parse");
-    formatelf::verify::run(&img, bytes.len() as u64)
+    let img = patchelf_rust::parser::parse(&bytes).expect("mutated output must re-parse");
+    patchelf_rust::verify::run(&img, bytes.len() as u64)
         .map_err(|e| TestCaseError::fail(format!("verify rejected our output: {e}")))?;
     assert_dynstr_synced(bin);
     Ok(())

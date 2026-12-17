@@ -1,16 +1,16 @@
 [package]
-name = "formatelf"
-version = "0.2.2"
+name = "patchelf-rust"
+version = "0.1.0"
 edition = "2024"
-description = "Modify the dynamic linker and RPATH of ELF executables"
+description = "An independent implementation of patchelf in Rust: modify the dynamic linker, RPATH and other ELF metadata of executables and shared libraries"
 license = "MIT"
 
 [lib]
-name = "formatelf"
+name = "patchelf_rust"
 path = "src/lib.rs"
 
 [[bin]]
-name = "formatelf"
+name = "patchelf-rust"
 path = "src/main.rs"
 test = false
 

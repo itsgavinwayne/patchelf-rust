@@ -120,9 +120,9 @@ const SPECS_LINKED: &[(&str, &str, &str, &[&str])] = &[(
     &["-fPIE", "-pie", "-L{dir}", "-lver", "-Wl,-rpath,{dir}"],
 )];
 
-/// The formatelf binary under test.
+/// The patchelf-rust binary under test.
 pub fn ours() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_formatelf"))
+    Path::new(env!("CARGO_BIN_EXE_patchelf-rust"))
 }
 
 /// Run a read-only op on `file` and return its stdout, asserting success.
@@ -216,13 +216,13 @@ pub fn toolchain_sos() -> Vec<PathBuf> {
     env_paths(&["TC_RUST_CDYLIB", "TC_CXX_SO", "TC_GO_CSHARED"])
 }
 
-/// Apply our formatelf to `file`, asserting success.
+/// Apply our patchelf-rust to `file`, asserting success.
 pub fn patch(file: &Path, args: &[&str]) {
     let st = retry_txtbusy(|| Command::new(ours()).args(args).arg(file).status()).unwrap();
     assert!(st.success(), "patch {args:?} failed");
 }
 
-/// Run our formatelf with `args` on `file` and return (success, stderr).
+/// Run our patchelf-rust with `args` on `file` and return (success, stderr).
 ///
 /// The reference patchelf, but only if both it and zig are present; otherwise
 /// the caller skips (and the missing tool is named on stderr once). Differential tests gate on this.
@@ -265,9 +265,9 @@ fn note_missing(what: &'static str) {
 /// Execute `file` and assert success, but skip silently when its `PT_INTERP`
 /// loader is absent (e.g. the nix build sandbox has no `/lib64/ld-linux`).
 pub fn assert_runs(file: &Path) {
-    use formatelf::ir::pt;
+    use patchelf_rust::ir::pt;
     let buf = std::fs::read(file).unwrap();
-    let img = formatelf::parser::parse(&buf).unwrap();
+    let img = patchelf_rust::parser::parse(&buf).unwrap();
     if let Some(seg) = img.phdrs.iter().find(|p| p.p_type == pt::INTERP) {
         let start = usize::try_from(seg.offset).unwrap();
         let end = start + usize::try_from(seg.filesz).unwrap();
@@ -294,9 +294,9 @@ pub fn assert_runs(file: &Path) {
 /// The loader resolves dynamic strings via `DT_STRTAB`'s address, not the section
 /// header, so after a relayout `DT_STRTAB` must point at the relocated .dynstr.
 pub fn assert_dynstr_synced(file: &Path) {
-    use formatelf::ir::dt;
+    use patchelf_rust::ir::dt;
     let buf = std::fs::read(file).unwrap();
-    let img = formatelf::parser::parse(&buf).unwrap();
+    let img = patchelf_rust::parser::parse(&buf).unwrap();
     let strtab = img
         .dynamic
         .iter()

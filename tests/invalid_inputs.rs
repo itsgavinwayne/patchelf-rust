@@ -7,7 +7,7 @@
 mod fixtures;
 
 use fixtures::{ours, sample};
-use formatelf::ir::sht;
+use patchelf_rust::ir::sht;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +29,7 @@ struct Base {
 impl Base {
     fn load() -> Self {
         let data = std::fs::read(sample("exe-dyn-le")).unwrap();
-        let img = formatelf::parser::parse(&data).unwrap();
+        let img = patchelf_rust::parser::parse(&data).unwrap();
         let shoff = usize::try_from(img.ehdr.shoff).unwrap();
         let by_name = (0..img.shdrs.len())
             .map(|i| (img.section_name(i).unwrap_or("").to_owned(), i))
@@ -226,7 +226,7 @@ fn the_upstream_cases_are_refused_in_the_references_words() {
     // A DT_NEEDED entry's value (its name's offset into .dynstr); upstream
     // takes the first entry, a DT_NEEDED in its base binary.
     let dyn_off = usize::try_from(b.u64_at(b.field(dynsec, 24))).unwrap();
-    let img = formatelf::parser::parse(&b.data).unwrap();
+    let img = patchelf_rust::parser::parse(&b.data).unwrap();
     let needed_slot = img
         .dynamic
         .iter()
@@ -292,7 +292,7 @@ fn the_upstream_cases_are_refused_in_the_references_words() {
     // itself succeeds. Upstream's case is section 1.
     let mut d = b.data.clone();
     d[b.field(1, 0)..b.field(1, 0) + 4].fill(0);
-    let refs = formatelf::ops::unnamed_section_refs(&formatelf::parser::parse(&d).unwrap());
+    let refs = patchelf_rust::ops::unnamed_section_refs(&patchelf_rust::parser::parse(&d).unwrap());
     let f = b.write("invalid-unnamed-section", &d);
     let (code, err, _) = run(&["--set-rpath", "/x", f.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
@@ -312,8 +312,8 @@ fn the_upstream_cases_are_refused_in_the_references_words() {
     // A section no symbol names draws no warning.
     let text = b.section(".text");
     let f = b.poke("unnamed-rodata", b.field(b.section(".rodata"), 0), &[0; 4]);
-    let refs = formatelf::ops::unnamed_section_refs(
-        &formatelf::parser::parse(&std::fs::read(&f).unwrap()).unwrap(),
+    let refs = patchelf_rust::ops::unnamed_section_refs(
+        &patchelf_rust::parser::parse(&std::fs::read(&f).unwrap()).unwrap(),
     );
     if refs.is_empty() {
         assert_eq!(run(&["--set-rpath", "/x", f.to_str().unwrap()]).1, "");
@@ -323,13 +323,13 @@ fn the_upstream_cases_are_refused_in_the_references_words() {
     let gnuhash_off = usize::try_from(b.u64_at(b.field(gnuhash, 24))).unwrap();
     // Rename a symbol the fixture does export or import, so the tables are
     // rebuilt and their headers read.
-    let img = formatelf::parser::parse(&b.data).unwrap();
+    let img = patchelf_rust::parser::parse(&b.data).unwrap();
     let dynsym = img.find_section(".dynsym").unwrap();
     let name = (1..img.section_data[dynsym].len() / 24)
         .find_map(|i| {
             let rec = &img.section_data[dynsym][i * 24..i * 24 + 24];
             let off = u64::from(u32::from_le_bytes(rec[..4].try_into().unwrap())); // little-endian fixture
-            let n = formatelf::ir::cstr(img.dynstr()?, off)?;
+            let n = patchelf_rust::ir::cstr(img.dynstr()?, off)?;
             (!n.is_empty()).then(|| n.to_owned())
         })
         .expect("a named dynamic symbol");
@@ -582,7 +582,7 @@ fn dynamic_strings_are_checked_as_read() {
 
     // Every DT_NEEDED name is looked up when the rpath is read or set, as
     // the reference does; DT_SONAME only by --print-soname.
-    let img = formatelf::parser::parse(&b.data).unwrap();
+    let img = patchelf_rust::parser::parse(&b.data).unwrap();
     let entries: Vec<(i64, u64)> = img
         .dynamic
         .iter()
@@ -675,11 +675,11 @@ fn dynamic_strings_are_checked_as_read() {
     // What the library makes of the file without a terminator: the entries
     // are there, the terminator is not.
     let bytes = std::fs::read(tmp("invalid-inputs").join("no-null")).unwrap();
-    let img = formatelf::parser::parse(&bytes).unwrap();
+    let img = patchelf_rust::parser::parse(&bytes).unwrap();
     assert!(!img.dynamic.is_empty() && img.dynamic.last().unwrap().tag != 0);
     let f = b.poke("dyn-size-0", b.field(dynsec, 32), &[0; 8]);
     let bytes = std::fs::read(&f).unwrap();
-    let img = formatelf::parser::parse(&bytes).unwrap();
+    let img = patchelf_rust::parser::parse(&bytes).unwrap();
     assert_eq!(img.shdrs[dynsec].sh_type, sht::DYNAMIC);
     assert_eq!(img.dynamic.len(), 0);
 }

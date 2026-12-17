@@ -4,7 +4,7 @@
 
 mod fixtures;
 
-use formatelf::{parser, serialize};
+use patchelf_rust::{parser, serialize};
 
 #[test]
 fn identity_preserves_trailing_overlay() {

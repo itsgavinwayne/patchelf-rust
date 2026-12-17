@@ -11,8 +11,8 @@
 mod fixtures;
 
 use fixtures::{assert_runs, copy, copy_from, ours, patch, sample, zig_available};
-use formatelf::ir::{pf, pt, shf, sht};
-use formatelf::parser;
+use patchelf_rust::ir::{pf, pt, shf, sht};
+use patchelf_rust::parser;
 use std::path::Path;
 use std::process::Command;
 
@@ -21,18 +21,18 @@ fn long_rpath() -> String {
 }
 
 /// Read a file into a leaked image, for inspection.
-fn read(file: &Path) -> formatelf::ir::ElfImage<'static> {
+fn read(file: &Path) -> patchelf_rust::ir::ElfImage<'static> {
     let data: &'static [u8] = Box::leak(std::fs::read(file).unwrap().into_boxed_slice());
     parser::parse(data).unwrap()
 }
 
-fn loads<'a>(img: &'a formatelf::ir::ElfImage<'_>) -> Vec<&'a formatelf::ir::Phdr> {
+fn loads<'a>(img: &'a patchelf_rust::ir::ElfImage<'_>) -> Vec<&'a patchelf_rust::ir::Phdr> {
     img.phdrs.iter().filter(|p| p.p_type == pt::LOAD).collect()
 }
 
 /// File offset of the bytes of a field in a program header: `idx` is the
 /// position in the table, `field` one of "flags", "offset", "vaddr", "filesz".
-fn phdr_field(img: &formatelf::ir::ElfImage<'_>, idx: usize, field: &str) -> usize {
+fn phdr_field(img: &patchelf_rust::ir::ElfImage<'_>, idx: usize, field: &str) -> usize {
     let base = usize::try_from(img.ehdr.phoff).unwrap() + idx * img.ehdr.phentsize as usize;
     base + match field {
         "flags" => 4,
@@ -52,7 +52,7 @@ fn set_u64(data: &mut [u8], at: usize, v: u64) {
 }
 
 /// Position of the first `PT_LOAD`, and of the one carrying `flags`.
-fn load_index(img: &formatelf::ir::ElfImage<'_>, want: u32) -> usize {
+fn load_index(img: &patchelf_rust::ir::ElfImage<'_>, want: u32) -> usize {
     img.phdrs
         .iter()
         .position(|p| p.p_type == pt::LOAD && p.flags & want == want)
@@ -198,7 +198,7 @@ fn interp_segment_follows_the_interp_section() {
         (img.shdrs[i].offset, img.shdrs[i].addr, img.shdrs[i].size)
     );
     assert_eq!(
-        formatelf::ir::cstr(&img.section_data[i], 0),
+        patchelf_rust::ir::cstr(&img.section_data[i], 0),
         Some("/lib/ld-linux-x86-64.so.2")
     );
 }
@@ -270,14 +270,14 @@ fn every_note_gets_its_own_segment() {
     if !zig_available() {
         return;
     }
-    let notes = |img: &formatelf::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
+    let notes = |img: &patchelf_rust::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
         img.phdrs
             .iter()
             .filter(|p| p.p_type == pt::NOTE)
             .map(|p| (p.offset, p.filesz))
             .collect()
     };
-    let sections = |img: &formatelf::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
+    let sections = |img: &patchelf_rust::ir::ElfImage<'_>| -> Vec<(u64, u64)> {
         (0..img.shdrs.len())
             .filter(|&i| img.shdrs[i].sh_type == sht::NOTE && img.shdrs[i].flags & shf::ALLOC != 0)
             .map(|i| (img.shdrs[i].offset, img.shdrs[i].size))

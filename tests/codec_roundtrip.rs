@@ -4,8 +4,8 @@
 
 mod fixtures;
 
-use formatelf::codec;
-use formatelf::parser;
+use patchelf_rust::codec;
+use patchelf_rust::parser;
 
 fn check(path: &std::path::Path) {
     let data = std::fs::read(path).unwrap();

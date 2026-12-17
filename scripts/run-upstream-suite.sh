@@ -1,12 +1,12 @@
 #!/bin/bash
-# Run patchelf's own test suite against one formatelf binary.
+# Run patchelf's own test suite against one patchelf-rust binary.
 #
 #   scripts/run-upstream-suite.sh [BINARY] [--src DIR] [--ref REF] [--out DIR]
 #
-# BINARY defaults to target/release/formatelf. The suite is `make -C tests
+# BINARY defaults to target/release/patchelf-rust. The suite is `make -C tests
 # check` in a checkout of NixOS/patchelf at REF (a tag or commit, default
 # 0.19.3): --src DIR names an existing checkout, otherwise one is cloned
-# (shallow) into ${FORMATELF_CACHE:-$HOME/.cache/formatelf}/patchelf-<ref>
+# (shallow) into ${PATCHELF_RUST_CACHE:-$HOME/.cache/patchelf-rust}/patchelf-<ref>
 # and bootstrapped (autoreconf, configure). make builds the suite's fixture
 # programs for this host. The binary under test is installed as src/patchelf,
 # the file every test runs, and the `src/patchelf` of a --src checkout is put
@@ -43,7 +43,7 @@ while [ $# -gt 0 ]; do
         *) [ -z "${BIN:-}" ] || die "two binaries given"; BIN=$1; shift ;;
     esac
 done
-BIN=${BIN:-$REPO/target/release/formatelf}
+BIN=${BIN:-$REPO/target/release/patchelf-rust}
 [ -x "$BIN" ] || die "no such binary: $BIN"
 BIN=$(readlink -f "$BIN")
 [ "$(uname -s)" = Linux ] || die "the suite's fixtures are Linux executables; run this on Linux"
@@ -58,7 +58,7 @@ LOG=$OUT/run.log
 if [ -n "$SRC" ]; then
     TREE=$(readlink -f "$SRC") || die "no such checkout: $SRC"
 else
-    TREE=${FORMATELF_CACHE:-$HOME/.cache/formatelf}/patchelf-$REF
+    TREE=${PATCHELF_RUST_CACHE:-$HOME/.cache/patchelf-rust}/patchelf-$REF
     if [ ! -d "$TREE/.git" ]; then
         mkdir -p "$(dirname "$TREE")"
         rm -rf "$TREE"

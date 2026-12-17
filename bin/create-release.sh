@@ -27,7 +27,7 @@ if [[ -n $uncommitted_changes ]]; then
   echo -e "There are uncommitted changes, exiting:\n${uncommitted_changes}" >&2
   exit 1
 fi
-git pull git@github.com:Mic92/formatelf main
+git pull git@github.com:itsgavinwayne/patchelf-rust main
 unpushed_commits=$(git log --format=oneline origin/main..main)
 if [[ -n $unpushed_commits ]]; then
   echo -e "\nThere are unpushed changes, exiting:\n$unpushed_commits" >&2
@@ -49,7 +49,7 @@ pr_url=$(gh pr create \
   --base main \
   --head "release-${version}" \
   --title "Release ${version}" \
-  --body "Release ${version} of formatelf")
+  --body "Release ${version} of patchelf-rust")
 gh pr merge "${pr_url##*/}" --auto --merge --delete-branch
 git checkout main
 
@@ -57,5 +57,5 @@ until gh pr view "release-${version}" --json state --jq .state | grep -q MERGED;
   echo "Waiting for PR to be merged..."
   sleep 5
 done
-git pull git@github.com:Mic92/formatelf main
-gh release create "${tag}" --draft --title "formatelf ${version}" --notes ""
+git pull git@github.com:itsgavinwayne/patchelf-rust main
+gh release create "${tag}" --draft --title "patchelf-rust ${version}" --notes ""

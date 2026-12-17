@@ -4,6 +4,18 @@ version = "0.1.0"
 edition = "2024"
 description = "An independent implementation of patchelf in Rust: modify the dynamic linker, RPATH and other ELF metadata of executables and shared libraries"
 license = "MIT"
+repository = "https://github.com/itsgavinwayne/patchelf-rust"
+readme = "README.md"
+keywords = ["patchelf", "elf", "rpath", "dynamic-linker", "binary"]
+categories = ["command-line-utilities", "development-tools::build-utils"]
+rust-version = "1.95"
+exclude = [
+  "/report/",
+  "/upstream/",
+  "/target-*/",
+  "/examples/",
+  "/fuzz/",
+]
 
 [lib]
 name = "patchelf_rust"

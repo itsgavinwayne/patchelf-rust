@@ -1,11 +1,11 @@
 //! `--set-entry-stub FILE`: make position-independent code from FILE the
 //! program's entry point. The code lands in a new executable section
-//! (`.formatelf.entry`) that the layout engine maps in its own `R+X` segment,
-//! and `e_entry` is pointed at it. So the stub can chain to the program, the
-//! original `e_entry` (a link-time address, to be biased like `AT_ENTRY`) is
-//! written as a 64-bit value in the file's byte order at offset 8 of the
-//! section; execution starts at offset 16. FILE therefore needs at least 16
-//! leading bytes of header it does not execute.
+//! (`.patchelf-rust.entry`) that the layout engine maps in its own `R+X`
+//! segment, and `e_entry` is pointed at it. So the stub can chain to the
+//! program, the original `e_entry` (a link-time address, to be biased like
+//! `AT_ENTRY`) is written as a 64-bit value in the file's byte order at
+//! offset 8 of the section; execution starts at offset 16. FILE therefore
+//! needs at least 16 leading bytes of header it does not execute.
 //!
 //! Re-running replaces the stub and keeps chaining to the real program entry,
 //! not to the previous stub.
@@ -16,7 +16,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::ir::{self, ElfImage, et, shf, sht};
 
-pub const SECTION: &str = ".formatelf.entry";
+pub const SECTION: &str = ".patchelf-rust.entry";
 /// Offset of the saved original entry address inside the section.
 pub const SAVED_ENTRY_OFFSET: usize = 8;
 /// Offset at which execution starts inside the section.

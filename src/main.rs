@@ -13,18 +13,18 @@ fn main() -> ExitCode {
     let me = id.name();
 
     // Multi-call (busybox-style): the auto-patchelf personality is selected by
-    // argv[0], so a `auto-formatelf`/`auto-patchelf` symlink dispatches here.
+    // argv[0], so a `auto-patchelf-rust`/`auto-patchelf` symlink dispatches here.
     let prog = raw
         .first()
         .and_then(|a| std::path::Path::new(a).file_name())
         .map_or(String::default(), |n| n.to_string_lossy().into_owned());
     if prog.starts_with("auto-") {
-        return match patchelf_rust::autoformatelf::parse_args(raw)
-            .and_then(|c| patchelf_rust::autoformatelf::run(&c))
+        return match patchelf_rust::auto_patchelf_rust::parse_args(raw)
+            .and_then(|c| patchelf_rust::auto_patchelf_rust::run(&c))
         {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("auto-formatelf: {e}");
+                eprintln!("auto-patchelf-rust: {e}");
                 ExitCode::FAILURE
             }
         };

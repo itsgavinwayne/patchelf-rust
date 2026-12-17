@@ -1,4 +1,4 @@
-pub mod autoformatelf;
+pub mod auto_patchelf_rust;
 pub mod cli;
 pub mod codec;
 pub mod error;

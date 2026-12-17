@@ -166,7 +166,7 @@ fn patched_bun_template_still_compiles_and_runs() {
     let src = sample("exe-bun-le");
     assert_runs(&src);
 
-    // Same interpreter under a longer path — the shape auto-formatelf produces.
+    // Same interpreter under a longer path — the shape auto-patchelf-rust produces.
     let interp = out(ours(), "--print-interpreter", &src);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bun-loaderdir-with-a-long-name");
     std::fs::create_dir_all(&dir).unwrap();

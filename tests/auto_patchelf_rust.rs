@@ -1,6 +1,8 @@
-//! End-to-end check of the multi-call `auto-formatelf` personality: it must
-//! resolve `DT_NEEDED` entries against the provided library dirs and set both
-//! the interpreter and RUNPATH.
+//! End-to-end check of the multi-call `auto-patchelf-rust` personality,
+//! selected by an `argv[0]` that starts with `auto-` (the Nix package's
+//! `auto-patchelf-rust`, and its `auto-patchelf` compatibility symlink): it
+//! must resolve `DT_NEEDED` entries against the provided library dirs and
+//! set both the interpreter and RUNPATH.
 
 mod fixtures;
 
@@ -18,7 +20,7 @@ fn stage_dependencies(lib: &Path, dir: &Path) {
 }
 
 #[test]
-fn auto_formatelf_sets_interpreter_and_rpath() {
+fn auto_patchelf_rust_sets_interpreter_and_rpath() {
     if !zig_available() {
         return;
     }
@@ -31,37 +33,42 @@ fn auto_formatelf_sets_interpreter_and_rpath() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&bin).unwrap();
 
-    let app = bin.join("app");
-    fs::copy(&exe, &app).unwrap();
     stage_dependencies(&lib, &libdir);
 
-    let status = Command::new(ours())
-        .arg0("auto-formatelf")
-        .arg("--interpreter")
-        .arg(&exe)
-        // Point libc at an empty dir so the staged sonames are not treated as
-        // libc and dropped (the ambient $NIX_BINTOOLS would otherwise apply).
-        .arg("--libc")
-        .arg(&root)
-        .arg("--paths")
-        .arg(&bin)
-        .arg("--libs")
-        .arg(&libdir)
-        .status()
-        .unwrap();
-    assert!(status.success(), "auto-formatelf failed");
+    // Both names the package installs for the personality.
+    for name in ["auto-patchelf-rust", "auto-patchelf"] {
+        let app = bin.join("app");
+        let _ = fs::remove_file(&app);
+        fs::copy(&exe, &app).unwrap();
+        let status = Command::new(ours())
+            .arg0(name)
+            .arg("--interpreter")
+            .arg(&exe)
+            // Point libc at an empty dir so the staged sonames are not treated
+            // as libc and dropped (the ambient $NIX_BINTOOLS would otherwise
+            // apply).
+            .arg("--libc")
+            .arg(&root)
+            .arg("--paths")
+            .arg(&bin)
+            .arg("--libs")
+            .arg(&libdir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} failed");
 
-    let rpath = out(ours(), "--print-rpath", &app);
-    assert!(
-        rpath.trim() == libdir.to_str().unwrap(),
-        "rpath {rpath:?} should be the lib dir"
-    );
-    let interp = out(ours(), "--print-interpreter", &app);
-    assert_eq!(interp.trim(), exe.to_str().unwrap());
+        let rpath = out(ours(), "--print-rpath", &app);
+        assert!(
+            rpath.trim() == libdir.to_str().unwrap(),
+            "{name}: rpath {rpath:?} should be the lib dir"
+        );
+        let interp = out(ours(), "--print-interpreter", &app);
+        assert_eq!(interp.trim(), exe.to_str().unwrap(), "{name}");
+    }
 }
 
 #[test]
-fn auto_formatelf_resolves_duplicate_libraries_in_search_order() {
+fn auto_patchelf_rust_resolves_duplicate_libraries_in_search_order() {
     if !zig_available() {
         return;
     }
@@ -88,7 +95,7 @@ fn auto_formatelf_resolves_duplicate_libraries_in_search_order() {
             let _ = fs::remove_file(&app);
             fs::copy(&exe, &app).unwrap();
             let status = Command::new(ours())
-                .arg0("auto-formatelf")
+                .arg0("auto-patchelf-rust")
                 .arg("--interpreter")
                 .arg(&exe)
                 .arg("--libc")
@@ -103,7 +110,7 @@ fn auto_formatelf_resolves_duplicate_libraries_in_search_order() {
                 .unwrap();
             assert!(
                 status.success(),
-                "auto-formatelf failed with {jobs} workers"
+                "auto-patchelf-rust failed with {jobs} workers"
             );
             assert_eq!(
                 out(ours(), "--print-rpath", &app).trim(),
@@ -115,7 +122,7 @@ fn auto_formatelf_resolves_duplicate_libraries_in_search_order() {
 }
 
 #[test]
-fn auto_formatelf_reports_unresolved_dependencies() {
+fn auto_patchelf_rust_reports_unresolved_dependencies() {
     if !zig_available() {
         return;
     }
@@ -128,7 +135,7 @@ fn auto_formatelf_reports_unresolved_dependencies() {
 
     // No --libs and an empty libc dir, so the deps cannot be found: must fail.
     let status = Command::new(ours())
-        .arg0("auto-formatelf")
+        .arg0("auto-patchelf-rust")
         .arg("--interpreter")
         .arg(&exe)
         .arg("--libc")
@@ -141,7 +148,7 @@ fn auto_formatelf_reports_unresolved_dependencies() {
 
     // ...unless they are explicitly ignored.
     let ignored = Command::new(ours())
-        .arg0("auto-formatelf")
+        .arg0("auto-patchelf-rust")
         .arg("--interpreter")
         .arg(&exe)
         .arg("--libc")

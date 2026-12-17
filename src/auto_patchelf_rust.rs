@@ -184,7 +184,7 @@ impl Cache {
     }
 }
 
-/// Resolved configuration for an auto-formatelf run.
+/// Resolved configuration for an auto-patchelf-rust run.
 pub struct Config {
     pub paths: Vec<PathBuf>,
     pub libs: Vec<PathBuf>,
@@ -201,7 +201,7 @@ pub struct Config {
     pub jobs: usize,
 }
 
-/// Parse auto-formatelf's command line. The interpreter and libc default to
+/// Parse auto-patchelf-rust's command line. The interpreter and libc default to
 /// the cc-wrapper's `nix-support` metadata (via `$NIX_BINTOOLS`), matching the
 /// nixpkgs hook, and can be overridden with `--interpreter`/`--libc`.
 ///
@@ -231,7 +231,7 @@ where
     let mut interpreter: Option<PathBuf> = None;
     let mut jobs: Option<usize> = None;
     let mut p = lexopt::Parser::from_iter(raw);
-    let cli = |e: lexopt::Error| Error::Cli(format!("auto-formatelf: {e}"));
+    let cli = |e: lexopt::Error| Error::Cli(format!("auto-patchelf-rust: {e}"));
 
     while let Some(arg) = p.next().map_err(cli)? {
         // These options take zero or more values (argparse nargs="*"); lexopt's
@@ -260,7 +260,7 @@ where
                 jobs = Some(
                     s.to_string_lossy()
                         .parse()
-                        .map_err(|_| Error::Cli("auto-formatelf: invalid --jobs".into()))?,
+                        .map_err(|_| Error::Cli("auto-patchelf-rust: invalid --jobs".into()))?,
                 );
             }
             Long("page-size") => {
@@ -268,17 +268,21 @@ where
                 let n: u64 = s
                     .to_string_lossy()
                     .parse()
-                    .map_err(|_| Error::Cli("auto-formatelf: invalid --page-size".into()))?;
+                    .map_err(|_| Error::Cli("auto-patchelf-rust: invalid --page-size".into()))?;
                 if !crate::layout::page_size_valid(n) {
                     return Err(Error::Cli(format!(
-                        "auto-formatelf: invalid --page-size {n}: the target machine's page size"
+                        "auto-patchelf-rust: invalid --page-size {n}: the target machine's page size"
                     )));
                 }
                 cfg.page_size = Some(n);
             }
-            // Trailing patchelf flags; formatelf needs none of them, so drop.
+            // Trailing patchelf flags; patchelf-rust needs none of them, so drop.
             Long("extra-args") => while p.value().is_ok() {},
-            _ => return Err(Error::Cli(format!("auto-formatelf: unexpected {arg:?}"))),
+            _ => {
+                return Err(Error::Cli(format!(
+                    "auto-patchelf-rust: unexpected {arg:?}"
+                )));
+            }
         }
     }
 
@@ -307,7 +311,7 @@ fn default_interpreter() -> Result<PathBuf> {
     let file = nix_support()
         .map(|s| s.join("dynamic-linker"))
         .ok_or_else(|| {
-            Error::Cli("auto-formatelf: no --interpreter and no $NIX_BINTOOLS".into())
+            Error::Cli("auto-patchelf-rust: no --interpreter and no $NIX_BINTOOLS".into())
         })?;
     let text = read(&file)?;
     Ok(PathBuf::from(String::from_utf8_lossy(&text).trim()))
@@ -334,7 +338,7 @@ struct Target {
 /// (after applying the `ignore_missing` globs), or if a file cannot be patched.
 pub fn run(cfg: &Config) -> Result<()> {
     if cfg.paths.is_empty() {
-        return Err(Error::Cli("auto-formatelf: no paths to patch".into()));
+        return Err(Error::Cli("auto-patchelf-rust: no paths to patch".into()));
     }
 
     let interp_data = read(&cfg.interpreter)?;
@@ -565,12 +569,12 @@ fn report_missing(missing: &[(PathBuf, String)], ignore: &[String]) -> Result<()
     for (file, dep) in missing {
         if ignore.iter().any(|pat| glob_match(pat, dep)) {
             eprintln!(
-                "auto-formatelf: ignoring missing {dep} wanted by {}",
+                "auto-patchelf-rust: ignoring missing {dep} wanted by {}",
                 file.display()
             );
         } else {
             eprintln!(
-                "auto-formatelf: {dep} not found, wanted by {}",
+                "auto-patchelf-rust: {dep} not found, wanted by {}",
                 file.display()
             );
             failed = true;
@@ -578,7 +582,7 @@ fn report_missing(missing: &[(PathBuf, String)], ignore: &[String]) -> Result<()
     }
     if failed {
         return Err(Error::Missing(
-            "auto-formatelf could not satisfy all dependencies; add them to --libs \
+            "auto-patchelf-rust could not satisfy all dependencies; add them to --libs \
              or pass --ignore-missing"
                 .into(),
         ));

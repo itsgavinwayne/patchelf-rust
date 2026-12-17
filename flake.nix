@@ -1,5 +1,5 @@
 {
-  description = "Modify the dynamic linker and RPATH of ELF executables";
+  description = "An independent implementation of patchelf in Rust: modify the dynamic linker, RPATH and other ELF metadata of executables and shared libraries";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.treefmt-nix.url = "github:numtide/treefmt-nix";
@@ -26,19 +26,20 @@
       packages = forAll (
         pkgs:
         let
-          formatelf = pkgs.callPackage ./package.nix { };
+          patchelfRust = pkgs.callPackage ./package.nix { };
         in
         {
-          default = formatelf;
-          inherit formatelf;
+          default = patchelfRust;
+          patchelf-rust = patchelfRust;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          autoFormatelfHook = pkgs.callPackage ./hook.nix { inherit formatelf; };
+          autoPatchelfRustHook = pkgs.callPackage ./hook.nix { inherit patchelfRust; };
         }
       );
 
-      # Complex real-world consumers of the auto-formatelf setup hook. Kept out
-      # of `checks` so a plain `nix flake check` does not pull large binaries.
+      # Complex real-world consumers of the auto-patchelf-rust setup hook. Kept
+      # out of `checks` so a plain `nix flake check` does not pull large
+      # binaries.
       examples = nixpkgs.lib.genAttrs [ "x86_64-linux" ] (
         system:
         let
@@ -46,7 +47,7 @@
         in
         {
           discord = pkgs.callPackage ./examples/discord.nix {
-            autoFormatelfHook = self.packages.${system}.autoFormatelfHook;
+            autoPatchelfRustHook = self.packages.${system}.autoPatchelfRustHook;
           };
         }
       );
@@ -63,7 +64,7 @@
           formatting = treefmtEval.${pkgs.stdenv.hostPlatform.system}.config.build.check self;
 
           clippy = pkgs.callPackage ./clippy.nix {
-            formatelf = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            patchelfRust = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -71,7 +72,7 @@
           # Clang is dropped: uncached on aarch64 (builds LLVM from source) and
           # its ELF output is covered by gcc. Linux only: the fixtures are ELF.
           tests = pkgs.callPackage ./test.nix {
-            formatelf = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            patchelfRust = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
             toolchainFixtures =
               builtins.removeAttrs self.legacyPackages.${pkgs.stdenv.hostPlatform.system}.toolchainFixtures
                 [

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 
-# Thin setup hook around `auto-formatelf`. It only gathers library directories
+# Thin setup hook around `auto-patchelf-rust`. It only gathers library directories
 # from the build inputs and forwards the configuration; all dependency
 # resolution and patching lives in the Rust binary.
 
@@ -49,7 +49,7 @@ autoPatchelf() {
     concatTo autoPatchelfFlagsArray autoPatchelfFlags
     concatTo patchelfFlagsArray patchelfFlags
 
-    auto-formatelf \
+    auto-patchelf-rust \
         -j "${NIX_BUILD_CORES:-0}" \
         ${norecurse:+--no-recurse} \
         --ignore-missing "${ignoreMissingDepsArray[@]}" \

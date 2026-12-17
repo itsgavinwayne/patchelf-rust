@@ -1,11 +1,11 @@
 {
   clippy,
-  formatelf,
+  patchelfRust,
 }:
 # Lint with the package's vendored deps and build env. installPhase is replaced
 # without runHook, so the patchelf-symlink postInstall is skipped.
-formatelf.overrideAttrs (old: {
-  pname = "formatelf-clippy";
+patchelfRust.overrideAttrs (old: {
+  pname = "patchelf-rust-clippy";
   nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ clippy ];
   buildPhase = ''
     runHook preBuild

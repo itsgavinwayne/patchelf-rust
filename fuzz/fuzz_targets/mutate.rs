@@ -24,11 +24,11 @@ fn strip_sections(mut data: Vec<u8>) -> Vec<u8> {
 }
 
 /// Real binaries to mutate, loaded once. The test fixtures live in the main
-/// crate's target dir; FORMATELF_FUZZ_FIXTURES overrides the location.
+/// crate's target dir; PATCHELF_RUST_FUZZ_FIXTURES overrides the location.
 fn bases() -> &'static [Vec<u8>] {
     static BASES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     BASES.get_or_init(|| {
-        let dir = std::env::var("FORMATELF_FUZZ_FIXTURES").unwrap_or_else(|_| {
+        let dir = std::env::var("PATCHELF_RUST_FUZZ_FIXTURES").unwrap_or_else(|_| {
             format!("{}/../target/tmp/elf-fixtures", env!("CARGO_MANIFEST_DIR"))
         });
         let files: Vec<Vec<u8>> = std::fs::read_dir(dir)

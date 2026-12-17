@@ -323,8 +323,8 @@ pub fn c_patchelf() -> Option<PathBuf> {
 }
 
 pub fn zig_available() -> bool {
-    let ok =
-        std::env::var_os("FORMATELF_ZIG_FIXTURES").is_some() || tool_available("zig", &["version"]);
+    let ok = std::env::var_os("PATCHELF_RUST_ZIG_FIXTURES").is_some()
+        || tool_available("zig", &["version"]);
     if !ok {
         note_missing("zig on PATH (the ELF fixtures are compiled with it)");
     }
@@ -344,7 +344,7 @@ fn dir() -> &'static Path {
     DIR.get_or_init(|| {
         // Prefer fixtures pre-built by nix (zig-fixtures.nix), so the sandbox
         // does not pay the ~90s cold zig compile.
-        if let Some(pre) = std::env::var_os("FORMATELF_ZIG_FIXTURES") {
+        if let Some(pre) = std::env::var_os("PATCHELF_RUST_ZIG_FIXTURES") {
             return PathBuf::from(pre);
         }
         let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("elf-fixtures");

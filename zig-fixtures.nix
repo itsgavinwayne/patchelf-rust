@@ -8,7 +8,7 @@
   zig,
 }:
 stdenv.mkDerivation {
-  name = "formatelf-zig-fixtures";
+  name = "patchelf-rust-zig-fixtures";
   dontUnpack = true;
   # fixupPhase would shrink rpaths and strip, corrupting the fixtures.
   dontFixup = true;

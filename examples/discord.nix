@@ -8,7 +8,7 @@
   lib,
   stdenv,
   fetchurl,
-  autoFormatelfHook,
+  autoPatchelfRustHook,
   # graphical / runtime stack
   alsa-lib,
   at-spi2-atk,
@@ -50,7 +50,7 @@ stdenv.mkDerivation (finalAttrs: {
     hash = "sha256-mkqyc9Co8ineL6dcJKaRJD4TVG1RYij//OgzMh/tLDA=";
   };
 
-  nativeBuildInputs = [ autoFormatelfHook ];
+  nativeBuildInputs = [ autoPatchelfRustHook ];
 
   buildInputs = [
     alsa-lib
@@ -134,7 +134,7 @@ stdenv.mkDerivation (finalAttrs: {
   '';
 
   meta = {
-    description = "Prebuilt Discord client, patched with auto-formatelf";
+    description = "Prebuilt Discord client, patched with auto-patchelf-rust";
     platforms = [ "x86_64-linux" ];
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
   };

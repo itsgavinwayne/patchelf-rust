@@ -1,17 +1,17 @@
 {
   lib,
   makeSetupHook,
-  formatelf,
+  patchelfRust,
   stdenv,
 }:
-# Drop-in equivalent of nixpkgs' autoPatchelfHook, backed by auto-formatelf.
-# The bintools dependency supplies $NIX_BINTOOLS, from which auto-formatelf
-# reads the dynamic linker and libc.
+# Drop-in equivalent of nixpkgs' autoPatchelfHook, backed by
+# auto-patchelf-rust. The bintools dependency supplies $NIX_BINTOOLS, from
+# which auto-patchelf-rust reads the dynamic linker and libc.
 makeSetupHook {
-  name = "auto-formatelf-hook";
+  name = "auto-patchelf-rust-hook";
   propagatedBuildInputs = [
-    formatelf
+    patchelfRust
     stdenv.cc.bintools
   ];
   meta.platforms = lib.platforms.linux;
-} ./auto-formatelf-hook.sh
+} ./auto-patchelf-rust-hook.sh
